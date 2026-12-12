@@ -1033,6 +1033,12 @@ impl RemoteVehicleLooksState {
         self.done
     }
 
+    /// Items sent and not yet confirmed, or a siren still to turn back on.
+    #[inline]
+    pub fn owes_work(&self) -> bool {
+        self.siren_on || !self.awaiting.is_empty()
+    }
+
     /// `true` when the last finished pass left the copy holding the full looks.
     #[inline]
     pub const fn exact(&self) -> bool {
@@ -1295,35 +1301,60 @@ fn reconcile(
     if !tracker.reconcile.is_due(model, now) || !take_frame_budget(false) {
         return;
     }
+    let held = reconcile_step(
+        tracker,
+        object_id,
+        now,
+        || read(m, car, model),
+        |want, awaiting, siren_on| apply_detailed(m, car, model, want, awaiting, siren_on),
+        |line| m.log(line),
+    );
+    if let Some(version) = held {
+        m.log(&format!(
+            "vehicle_looks: object {object_id} handed over before its copy took the stored looks (v{version}); keeping them, sending nothing while we own it",
+        ));
+    }
+}
+
+/// One reconcile pass on a handed-over copy. Returns the stored version when
+/// the handover ends without the copy holding it (kept, nothing sent).
+fn reconcile_step(
+    tracker: &mut LocalVehicleLooksTracker,
+    object_id: u32,
+    now: Instant,
+    mut read: impl FnMut() -> Option<VehicleLooks>,
+    apply: impl FnOnce(&VehicleLooks, &[u32], bool) -> VehicleLooksApplyOutcome,
+    mut log: impl FnMut(&str),
+) -> Option<u32> {
     let Some(stored) = tracker.reconcile.desired().cloned() else {
         tracker.finish_handover(object_id, None, now);
-        return;
+        return None;
     };
     // Reading is safe on any car: a copy that already holds the stored looks
-    // is adopted as it is, even while someone drives it.
-    if let Some(reading) = read(m, car, model)
+    // is adopted as it is, even while someone drives it. Not while an earlier
+    // pass still owes work on it: items it sent may have turned the siren off,
+    // and that is put right before the handover ends.
+    if !tracker.reconcile.owes_work()
+        && let Some(reading) = read()
         && holds_exactly(&stored, &reading)
     {
         tracker.finish_handover(object_id, Some(&reading), now);
-        return;
+        return None;
     }
-    let _ = tracker.reconcile.run(m, object_id, car, model, now);
+    if let Some(line) = tracker.reconcile.pass(object_id, now, apply).log_line {
+        log(&line);
+    }
     if !tracker.reconcile.is_done() {
-        return;
+        return None;
     }
     let reading = tracker
         .reconcile
         .exact()
-        .then(|| read(m, car, model))
+        .then(&mut read)
         .flatten()
         .filter(|r| holds_exactly(&stored, r));
-    if reading.is_none() {
-        m.log(&format!(
-            "vehicle_looks: object {object_id} handed over before its copy took the stored looks (v{}); keeping them, sending nothing while we own it",
-            stored.version
-        ));
-    }
     tracker.finish_handover(object_id, reading.as_ref(), now);
+    reading.is_none().then_some(stored.version)
 }
 
 /// Polls an owned vehicle's looks and sends revisions over `client`: debounced
@@ -2399,6 +2430,60 @@ mod tests {
         assert!(remote.siren_on);
         remote.sync_entity(Guid { low: 2, high: 500 });
         assert!(!remote.siren_on && remote.awaiting.is_empty());
+    }
+
+    #[test]
+    fn a_handover_with_a_lightbar_confirmed_later_turns_the_siren_back_on_first() {
+        let t0 = Instant::now();
+        let npc = 31;
+        let model = 0xC09;
+        let stored = VehicleLooks {
+            version: 3,
+            model,
+            ..make_looks(
+                0x77,
+                0,
+                vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1), (LIGHTBAR_SLOT, 0xC1)],
+            )
+        };
+        // Handed over a police copy (siren on) that differs: reconciling.
+        let mut copy = police_copy(model);
+        let mut t = LocalVehicleLooksTracker::default();
+        t.follow_model(model);
+        t.sync_baseline(npc, model, Some(&stored));
+        assert!(t.reconciling());
+        let step = |t: &mut LocalVehicleLooksTracker, copy: &mut FakeCopy, at| {
+            let reading = copy.read();
+            reconcile_step(
+                t,
+                npc,
+                at,
+                || reading.clone(),
+                |want, awaiting, siren_on| {
+                    let have = copy.read().expect("readable");
+                    fit_copy(copy, want, have, awaiting, siren_on, catalog, paint)
+                },
+                |_| {},
+            )
+        };
+
+        // Pass 1 sends both items with the siren on; nothing has landed yet.
+        let mut at = t0;
+        assert_eq!(step(&mut t, &mut copy, at), None);
+        assert_eq!(copy.queued, vec![0xB1, 0xC1]);
+        assert!(t.reconciling());
+
+        // Both land before the next pass, and landing turns the siren off. The
+        // parts now match exactly, but the siren is still owed.
+        copy.land(&[0xB1, 0xC1]);
+        assert!(!copy.siren);
+        at += VEHICLE_LOOKS_RETRY_INTERVAL;
+        assert!(t.reconcile.is_due(model, at));
+        assert_eq!(step(&mut t, &mut copy, at), None);
+        assert!(copy.siren && copy.reasserts == 1, "the siren was dropped at handover");
+        // The handover ends only now, adopting the copy as it reads.
+        assert!(!t.reconciling() && !t.held());
+        assert!(t.poll_due(Some(npc), at + Duration::from_secs(60)));
     }
 
     #[test]
