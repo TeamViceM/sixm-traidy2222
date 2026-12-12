@@ -32,7 +32,7 @@ const TAP_MOST: std::time::Duration = std::time::Duration::from_millis(600);
 /// Following LB and RB to tell a tap (pressed and let go, alone and soon)
 /// from a modifier held for a shortcut.
 #[derive(Clone, Copy, Default)]
-struct Taps {
+pub(crate) struct Taps {
     down: u32,
     spoiled: bool,
     since: Option<std::time::Instant>,
@@ -41,7 +41,7 @@ struct Taps {
 impl Taps {
     /// The shoulder buttons tapped, with `buttons` held at `now`. `fresh`: a
     /// pad just found, whose buttons may have been down before it was seen.
-    fn step(&mut self, buttons: u32, now: std::time::Instant, fresh: bool) -> u32 {
+    pub(crate) fn step(&mut self, buttons: u32, now: std::time::Instant, fresh: bool) -> u32 {
         let shoulders = buttons & SHOULDERS;
         if fresh {
             *self = Taps { down: shoulders, spoiled: shoulders != 0, since: Some(now) };
@@ -187,13 +187,17 @@ pub fn sample(m: &Mod) -> Option<RawPad> {
 /// Whether LB or RB in `mask` was tapped since the last tick: pressed and let
 /// go alone, not held for a shortcut. Only for pads sixm reads itself.
 pub fn tapped(m: &Mod, mask: u32) -> bool {
+    taps(m) & mask != 0
+}
+/// LB and RB as tapped since the last tick ([`tapped`]).
+pub fn taps(m: &Mod) -> u32 {
     #[cfg(windows)]
     {
         let frame = physical::frame();
-        if frame.raw.is_some() { return frame.taps & mask != 0; }
+        if frame.raw.is_some() { return frame.taps; }
     }
-    let _ = (m, mask);
-    false
+    let _ = m;
+    0
 }
 pub fn pressed(m: &Mod, mask: u32) -> bool {
     #[cfg(windows)]
@@ -248,12 +252,12 @@ mod tests {
         let mapping = [pad::UP,pad::DOWN,pad::LEFT,pad::RIGHT,pad::A,pad::B,pad::X,pad::Y,0,0];
         let mut n = Navigation::default();
         let t = Instant::now();
-        n.tick_sample(Some(1), Some(empty), t, mapping, 0);
+        n.tick_sample(Some(1), Some(empty), t, mapping, 0, 0);
         let expected = [(0x1, "up"), (0x2, "down"), (0x4, "left"), (0x8, "right"),
                         (0x1000, "accept"), (0x2000, "back"), (0x4000, "secondary"), (0x8000, "tertiary")];
         for (raw, action) in expected {
             // Reproduce a whole physical tap between two SixM frames.
-            assert_eq!(n.tick_sample(Some(1), Some(empty), t, mapping, xinput_buttons(raw)),Some(action));
+            assert_eq!(n.tick_sample(Some(1), Some(empty), t, mapping, xinput_buttons(raw), 0),Some(action));
         }
         assert!(!pad_edge_matches(0,pad::A,xinput_buttons(0x4)));
         assert!(!pad_edge_matches(0,pad::B,xinput_buttons(0x8)));

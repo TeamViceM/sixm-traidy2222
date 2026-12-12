@@ -1075,7 +1075,9 @@ pub fn tick(m: &Mod) {
     advance_pending_warp(m);
     release_entry_override(m);
     guard_driver_seat(m);
-    if keys::pressed(m, keys::Action::Ride) && !crate::resources::holding_input() {
+    // Asked for only while it can run: so its button is kept from the game
+    // only then (`keys::kept_from_game`).
+    if !crate::resources::holding_input() && keys::pressed(m, keys::Action::Ride) {
         match get_in(m) {
             Ok(done) => crate::ui::notify(&m, &done, 2000),
             Err(e) => crate::ui::notify(&m, &e, 3000),

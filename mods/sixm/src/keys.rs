@@ -160,29 +160,58 @@ type Profile = [Binding; N];
 static BOUND: Mutex<Option<Profile>> = Mutex::new(None);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The pad shortcuts made of a modifier and a button, for the runner's pad
-/// reads to see (they run on its threads, without a `Mod`).
+/// reads to see (they run on its threads, without a `Mod`). Only those of
+/// shortcuts, not of the menu's own controls: while those work, sixm holds
+/// all of the input anyway.
 static CHORDS: [AtomicU32; N] = [const { AtomicU32::new(0) }; N];
+/// When each action was last asked for ([`pad_pressed`]), in milliseconds
+/// since [`clock`] began; 0 never. Those asking ask only when the action can
+/// run (the player list only while a resource shows it, the ride only while
+/// sixm does not hold the input), and every tick while it can.
+static ASKED: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+/// How long after it was last asked for a shortcut still counts as live:
+/// several ticks, so the runner's reads between two ticks see it.
+const LIVE_MS: u64 = 250;
+
+fn clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // From 1, so 0 can mean never.
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
 
 fn publish(p: &Profile) {
-    for (chord, b) in CHORDS.iter().zip(p) {
-        let shortcut = b.pad & MODS != 0 && b.pad & !MODS != 0;
+    for (i, (chord, b)) in CHORDS.iter().zip(p).enumerate() {
+        let shortcut = !modal(ACTIONS[i].0) && b.pad & MODS != 0 && b.pad & !MODS != 0;
         chord.store(if shortcut { b.pad } else { 0 }, Ordering::Relaxed);
     }
 }
 
-/// The buttons of `chords` that the game is not to see with `held` down: a
-/// shortcut's button while its modifier is held, so pressing it opens sixm's
-/// menu and not the game's phone as well.
-fn kept(chords: impl Iterator<Item = u32>, held: u32) -> u32 {
-    chords.filter(|&c| c != 0 && held & c & MODS == c & MODS).fold(0, |kept, c| kept | (c & !MODS))
+/// Whether an action last asked for at `asked` is live at `now`.
+fn live(asked: u64, now: u64) -> bool {
+    asked != 0 && now.saturating_sub(asked) <= LIVE_MS
 }
 
-/// The buttons the game is not to see now, with `held` down ([`kept`]).
+/// The buttons of `chords` that the game is not to see with `held` down: a
+/// shortcut's button while exactly its modifiers are held, as when pressing
+/// it runs the shortcut ([`pad_matches`]), so it opens sixm's menu and not
+/// the game's phone as well.
+fn kept(chords: impl Iterator<Item = u32>, held: u32) -> u32 {
+    chords.filter(|&c| c != 0 && held & MODS == c & MODS).fold(0, |kept, c| kept | (c & !MODS))
+}
+
+/// The buttons the game is not to see now, with `held` down ([`kept`]): of
+/// the shortcuts live now.
 pub fn kept_from_game(held: u32) -> u32 {
     if held & MODS == 0 {
         return 0;
     }
-    kept(CHORDS.iter().map(|c| c.load(Ordering::Relaxed)), held)
+    let now = clock();
+    let live = CHORDS
+        .iter()
+        .zip(&ASKED)
+        .filter(|(_, asked)| live(asked.load(Ordering::Relaxed), now))
+        .map(|(c, _)| c.load(Ordering::Relaxed));
+    kept(live, held)
 }
 pub fn epoch() -> u64 {
     EPOCH.load(Ordering::Relaxed)
@@ -404,6 +433,7 @@ pub fn pad_edge_matches(held: u32, binding: u32, pressed: u32) -> bool {
     primary != 0 && pressed & primary != 0 && pad_matches(held | primary, binding)
 }
 pub fn pad_pressed(m: &Mod, a: Action) -> bool {
+    ASKED[a as usize].store(clock(), Ordering::Relaxed);
     let b = pad_bits(m, a);
     // LB or RB alone, which are also the shortcuts' modifiers: a tap.
     if b != 0 && b & !MODS == 0 {
@@ -699,11 +729,6 @@ pub fn reset(m: &Mod) -> Result<(), String> {
     save(m, defaults())
 }
 
-/// A key's name as the settings show it.
-pub fn key_name(k: u32) -> String {
-    name_of(k)
-}
-
 pub fn command(m: &Mod, action: Option<&str>, key: Option<&str>) -> Result<String, String> {
     let mut p = all(m);
     if let Some(action) = action {
@@ -752,6 +777,29 @@ mod tests {
         assert_eq!(kept(chords(), 0), 0);
         // LB and RB alone (pages and tabs) are not shortcuts, and keep nothing.
         assert!(!chords().any(|c| c == pad::LEFT_SHOULDER || c == pad::RIGHT_SHOULDER));
+        // Both held: no shortcut runs (each needs exactly its own), and the
+        // game sees every button.
+        assert_eq!(kept(chords(), pad::LEFT_SHOULDER | pad::RIGHT_SHOULDER), 0);
+        // R1 + Up held after letting go of L1: the browser's again.
+        assert_eq!(kept(chords(), pad::RIGHT_SHOULDER | pad::UP) & pad::UP, pad::UP);
+    }
+    #[test]
+    fn a_shortcut_is_kept_only_while_something_can_run_it() {
+        assert!(!live(0, 1000), "never asked for");
+        assert!(live(1000, 1000));
+        assert!(live(1000, 1000 + LIVE_MS));
+        assert!(!live(1000, 1001 + LIVE_MS), "not asked for lately");
+        // Only shortcuts: the menu's own controls are left to the hold.
+        let mut p = defaults();
+        p[Up as usize].pad = pad::RIGHT_SHOULDER | pad::LEFT;
+        publish(&p);
+        assert_eq!(CHORDS[Up as usize].load(Ordering::Relaxed), 0);
+        assert_eq!(CHORDS[Roster as usize].load(Ordering::Relaxed), pad::RIGHT_SHOULDER | pad::DOWN);
+        // Nothing asked for: nothing kept.
+        assert_eq!(kept_from_game(pad::RIGHT_SHOULDER), 0);
+        ASKED[Roster as usize].store(clock(), Ordering::Relaxed);
+        assert_eq!(kept_from_game(pad::RIGHT_SHOULDER), pad::DOWN);
+        ASKED[Roster as usize].store(0, Ordering::Relaxed);
     }
     #[test]
     fn pages_and_tabs_get_lb_and_rb_once_and_keep_a_players_choice() {
