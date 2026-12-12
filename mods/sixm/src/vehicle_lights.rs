@@ -414,16 +414,22 @@ pub const fn decode_headlights_with_reason(
             };
             return (Some(true), Some(true), reason);
         }
+        // A high beam that did not read stays unknown, as for the indicators:
+        // taking it as "off" would count as a fresh read and bypass the hold.
+        let high_known_off = match high_beam {
+            Some(false) => Some(false),
+            _ => None,
+        };
         if lb {
             let reason = if matches!(mode, Some(0)) {
                 LightsDecodeReason::AutoLowBeam
             } else {
                 LightsDecodeReason::LiveLowBeam
             };
-            return (Some(true), Some(false), reason);
+            return (Some(true), high_known_off, reason);
         }
         if matches!(entry_count, Some(0)) && matches!(mode, Some(2)) {
-            return (Some(true), Some(false), LightsDecodeReason::ModeOnStreaming);
+            return (Some(true), high_known_off, LightsDecodeReason::ModeOnStreaming);
         }
         let reason = match mode {
             Some(0) => {
@@ -560,6 +566,26 @@ impl LocalLightsStabilizer {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.by_vehicle.len()
+    }
+
+    /// [`Self::step`] with a high beam that may not have read: the headlights
+    /// are stabilized as usual, and an unread high beam stays `None` while
+    /// they are on (its last value is left for the hold to keep).
+    pub fn step_partial(
+        &mut self,
+        vehicle: Guid,
+        raw: VehicleLightsRaw,
+        raw_lights: bool,
+        raw_high: Option<bool>,
+        now: Instant,
+    ) -> (bool, Option<bool>) {
+        let high = raw_high.unwrap_or_else(|| {
+            self.by_vehicle
+                .get(&guid_key(vehicle))
+                .is_some_and(|st| st.last_high)
+        });
+        let (lights, high) = self.step(vehicle, raw, raw_lights, high, now);
+        (lights, if raw_high.is_some() || !lights { Some(high) } else { None })
     }
 
     pub fn step(
@@ -1399,15 +1425,15 @@ pub(crate) fn sample_local(
 ) -> Option<VehicleLights> {
     let (raw, comp_byte) = read_vehicle_lights_raw_with_comp(m, veh);
     let (decoded_lights, decoded_high) = raw.decode();
-    let head = if let (Some(hl), Some(hb)) = (decoded_lights, decoded_high) {
-        Some(
-            LOCAL_STABILIZER
+    let head = match decoded_lights {
+        Some(hl) => {
+            let (lights, high) = LOCAL_STABILIZER
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .step(veh, raw, hl, hb, now),
-        )
-    } else {
-        None
+                .step_partial(veh, raw, hl, decoded_high, now);
+            (Some(lights), high)
+        }
+        None => (None, None),
     };
     let parts = local_parts(
         &raw,
@@ -1423,9 +1449,10 @@ pub(crate) fn sample_local(
 
 /// The parts of one local read. Each unread part stays `None` (unknown), so the
 /// hold keeps its last value instead of publishing "off".
-fn local_parts(raw: &VehicleLightsRaw, head: Option<(bool, bool)>, siren: Option<u8>) -> LightsParts {
+fn local_parts(raw: &VehicleLightsRaw, head: (Option<bool>, Option<bool>), siren: Option<u8>) -> LightsParts {
     LightsParts {
-        head,
+        lights: head.0,
+        high: head.1,
         brake: raw.brake_light,
         indicators: raw.decode_indicators().map(IndicatorMode::to_left_right),
         siren,
@@ -1439,8 +1466,10 @@ const LIGHTS_HOLD_CAP: usize = 32;
 /// One local read of a car's lights; `None` where that part could not be read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LightsParts {
-    /// Headlights and high beams (stabilized).
-    pub head: Option<(bool, bool)>,
+    /// Headlights (stabilized).
+    pub lights: Option<bool>,
+    /// High beams, held on their own: one can read while the other does not.
+    pub high: Option<bool>,
     pub brake: Option<bool>,
     /// Left and right indicators.
     pub indicators: Option<(bool, bool)>,
@@ -1452,7 +1481,8 @@ pub struct LightsParts {
 /// used to fill in a part that failed to read.
 #[derive(Clone, Copy, Debug, Default)]
 struct HeldParts {
-    head: Option<((bool, bool), Instant)>,
+    lights: Option<(bool, Instant)>,
+    high: Option<(bool, Instant)>,
     brake: Option<(bool, Instant)>,
     indicators: Option<((bool, bool), Instant)>,
     siren: Option<(u8, Instant)>,
@@ -1493,7 +1523,8 @@ impl LightsHold {
         horn: bool,
         now: Instant,
     ) -> Option<VehicleLights> {
-        if parts.head.is_none()
+        if parts.lights.is_none()
+            && parts.high.is_none()
             && parts.brake.is_none()
             && parts.indicators.is_none()
             && parts.siren.is_none()
@@ -1511,7 +1542,9 @@ impl LightsHold {
             }
         };
         let held = &mut self.last[at].1;
-        let (lights_on, high_on) = fill(parts.head, &mut held.head, (false, false), now);
+        let lights_on = fill(parts.lights, &mut held.lights, false, now);
+        // Every part is filled (and its read remembered) before combining.
+        let high_on = fill(parts.high, &mut held.high, false, now) && lights_on;
         let brake = fill(parts.brake, &mut held.brake, false, now);
         let (left, right) = fill(parts.indicators, &mut held.indicators, (false, false), now);
         let siren = fill(parts.siren, &mut held.siren, 0, now).min(MAX_SIREN_LEVEL);
@@ -2040,7 +2073,8 @@ mod tests {
         let t0 = Instant::now();
         let mut hold = LightsHold::new();
         let full = LightsParts {
-            head: Some((true, false)),
+            lights: Some(true),
+            high: Some(false),
             brake: Some(false),
             indicators: Some((false, false)),
             siren: Some(3),
@@ -2080,20 +2114,69 @@ mod tests {
             hazard: Some(false),
             ..Default::default()
         };
-        let out = hold.merge(car, local_parts(&left_on, Some((false, false)), Some(0)), false, t0).unwrap();
+        let out = hold.merge(car, local_parts(&left_on, (Some(false), Some(false)), Some(0)), false, t0).unwrap();
         assert_ne!(out.flags & light_flags::INDICATOR_LEFT, 0);
         // The left channel fails to read while the others read "off": still left.
         let partial = VehicleLightsRaw { indicator_left: None, ..left_on };
         let out = hold
-            .merge(car, local_parts(&partial, Some((false, false)), Some(0)), false, t0 + Duration::from_millis(500))
+            .merge(car, local_parts(&partial, (Some(false), Some(false)), Some(0)), false, t0 + Duration::from_millis(500))
             .unwrap();
         assert_ne!(out.flags & light_flags::INDICATOR_LEFT, 0, "an unread channel was published as off");
         // A full read of "off" turns it off.
         let off = VehicleLightsRaw { indicator_left: Some(false), ..left_on };
         let out = hold
-            .merge(car, local_parts(&off, Some((false, false)), Some(0)), false, t0 + Duration::from_millis(600))
+            .merge(car, local_parts(&off, (Some(false), Some(false)), Some(0)), false, t0 + Duration::from_millis(600))
             .unwrap();
         assert_eq!(out.flags & (light_flags::INDICATOR_LEFT | light_flags::INDICATOR_RIGHT), 0);
+    }
+
+    #[test]
+    fn consecutive_unread_high_beams_are_held_not_read_as_off() {
+        let car = Guid { low: 8, high: 6 };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut stab = LocalLightsStabilizer::new();
+        let mut hold = LightsHold::new();
+        let read = |stab: &mut LocalLightsStabilizer, hold: &mut LightsHold, high: Option<bool>, at| {
+            let raw = VehicleLightsRaw {
+                low_beam: Some(true),
+                high_beam: high,
+                drl: Some(false),
+                state_byte: Some(2),
+                entry_count: Some(19),
+                brake_light: Some(false),
+                indicator_left: Some(false),
+                indicator_right: Some(false),
+                hazard: Some(false),
+                ..Default::default()
+            };
+            let (hl, hb) = raw.decode();
+            assert_eq!(hl, Some(true));
+            if high.is_none() {
+                assert_eq!(hb, None, "an unread high beam decoded as a value");
+            }
+            let (lights, high) = stab.step_partial(car, raw, hl.unwrap(), hb, at);
+            hold.merge(car, local_parts(&raw, (Some(lights), high), Some(0)), false, at).unwrap()
+        };
+        // A confirmed high-beam read.
+        let out = read(&mut stab, &mut hold, Some(true), ms(0));
+        assert_ne!(out.flags & light_flags::HIGH_BEAMS, 0);
+        // Then the high beam fails to read on every sample while the low beam
+        // reads on: each miss is unknown, so the hold keeps it on.
+        for n in [100, 400, 800, 1200, 1450] {
+            let out = read(&mut stab, &mut hold, None, ms(n));
+            assert_ne!(out.flags & light_flags::HIGH_BEAMS, 0, "dropped at {n} ms");
+            assert_ne!(out.flags & light_flags::HEADLIGHTS, 0);
+        }
+        // Past the hold with no read since 0 ms: off, but the headlights,
+        // read fresh each time, stay on.
+        let out = read(&mut stab, &mut hold, None, ms(1600));
+        assert_eq!(out.flags & light_flags::HIGH_BEAMS, 0);
+        assert_ne!(out.flags & light_flags::HEADLIGHTS, 0);
+        // A real "off" read is taken at once.
+        let _ = read(&mut stab, &mut hold, Some(true), ms(1700));
+        let out = read(&mut stab, &mut hold, Some(false), ms(1750));
+        assert_eq!(out.flags & light_flags::HIGH_BEAMS, 0);
     }
 
     #[test]
@@ -2103,7 +2186,8 @@ mod tests {
         let ms = |n: u64| t0 + Duration::from_millis(n);
         let mut hold = LightsHold::new();
         let all = LightsParts {
-            head: Some((true, false)),
+            lights: Some(true),
+            high: Some(false),
             brake: Some(false),
             indicators: Some((true, false)),
             siren: Some(3),
@@ -2113,17 +2197,17 @@ mod tests {
         let out = hold.merge(car, LightsParts { siren: None, ..all }, false, ms(1000)).unwrap();
         assert_eq!(out.siren, 3);
         // 1.4 s: the siren reads again, the headlights do not.
-        let out = hold.merge(car, LightsParts { head: None, ..all }, false, ms(1400)).unwrap();
+        let out = hold.merge(car, LightsParts { lights: None, high: None, ..all }, false, ms(1400)).unwrap();
         assert_ne!(out.flags & light_flags::HEADLIGHTS, 0);
         // 2.2 s: the siren is unread again. Its last good read is 0.8 s old, so it
         // still holds, although no read since 0 ms had every part.
-        let out = hold.merge(car, LightsParts { siren: None, head: None, ..all }, false, ms(2200)).unwrap();
+        let out = hold.merge(car, LightsParts { siren: None, lights: None, high: None, ..all }, false, ms(2200)).unwrap();
         assert_eq!(out.siren, 3);
         assert_ne!(out.flags & light_flags::SIREN, 0);
         // The headlights were last read at 1.0 s: still held at 2.2 s ...
         assert_ne!(out.flags & light_flags::HEADLIGHTS, 0);
         // ... and off once that read is past the hold, while fresh parts stay.
-        let out = hold.merge(car, LightsParts { head: None, ..all }, false, ms(2600)).unwrap();
+        let out = hold.merge(car, LightsParts { lights: None, high: None, ..all }, false, ms(2600)).unwrap();
         assert_eq!(out.flags & light_flags::HEADLIGHTS, 0);
         assert_eq!(out.siren, 3);
         assert_ne!(out.flags & light_flags::INDICATOR_LEFT, 0);
