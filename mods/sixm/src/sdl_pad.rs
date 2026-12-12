@@ -11,14 +11,19 @@
 //! API: one `jmp [rip+x]`), which lies in SDL3's writable data. The button
 //! and axis entries of that table are swapped for ours, which pass each read
 //! through unless the input is held. sixm's own reads call SDL's functions
-//! straight, and SDL's own calls never use the table. SDL3 is held loaded
-//! while its entries are ours, and they are put back when the mod is
-//! unloaded ([`undo`]). If one cannot be (something swapped it after us and
-//! may still call us), or a call of ours does not end, this copy of the mod
-//! stays loaded, its functions passing every read straight to SDL's.
+//! straight, and SDL's own calls never use the table.
+//!
+//! The entries point into a gate of sixm's (`call_gate`), in memory that is
+//! never freed, which counts each call before it reads whether to come into
+//! sixm. Unloading closes the gate, after which every call goes straight to
+//! SDL's function, and waits until none is left in sixm; then no call is in
+//! sixm or can still reach it, even one already on its way. The entries are
+//! put back after, and SDL3, held loaded while they were ours, let go of. An
+//! entry that cannot be put back (something swapped it after us) stays
+//! pointing at the closed gate, and SDL3 stays loaded for it. Only a call
+//! still in sixm 2 s after closing keeps this copy of the mod loaded.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 use larp_mod_api::{RawPad, pad};
 
@@ -75,51 +80,16 @@ fn entry_of(code: &[u8], at: usize) -> Option<usize> {
         .map(|e| e as usize)
 }
 
-/// How putting the table back went.
-#[derive(Debug, PartialEq)]
+/// Puts back each swapped entry (`slot`, ours, theirs) that is still ours.
+/// False if one is not: something swapped it after us, and may still call
+/// ours. It is left as it is.
 #[cfg_attr(not(windows), allow(dead_code))]
-enum Undone {
-    /// Every entry is SDL's again and no call of ours is left.
-    All,
-    /// An entry is not ours to put back, or a call did not end: our
-    /// functions may still be called, and must stay loaded.
-    Stuck,
-}
-
-/// How long a call that read its entry just before it was put back may take
-/// to count itself in `active`.
-const SETTLE: Duration = Duration::from_millis(20);
-
-/// Puts back each swapped entry (`slot`, ours, theirs) that is still ours,
-/// then waits up to `wait` for the calls in our functions (`active`) to end.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn undo(patches: &[(&AtomicUsize, usize, usize)], active: &AtomicUsize, wait: Duration) -> Undone {
-    let mut stuck = false;
-    for &(slot, ours, theirs) in patches {
-        // Not ours any more: whatever swapped it may call ours. It is left.
-        stuck |= slot
-            .compare_exchange(ours, theirs, Ordering::AcqRel, Ordering::Acquire)
-            .is_err();
-    }
-    let until = Instant::now() + wait;
-    let quiet = || {
-        while active.load(Ordering::Acquire) != 0 {
-            if Instant::now() >= until {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        true
-    };
-    if !quiet() {
-        return Undone::Stuck;
-    }
-    std::thread::sleep(SETTLE);
-    if stuck || !quiet() {
-        Undone::Stuck
-    } else {
-        Undone::All
-    }
+fn put_back(patches: &[(&AtomicUsize, usize, usize)]) -> bool {
+    patches.iter().fold(true, |all, &(slot, ours, theirs)| {
+        slot.compare_exchange(ours, theirs, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && all
+    })
 }
 
 #[cfg(windows)]
@@ -141,7 +111,9 @@ mod win {
     use super::*;
     use std::ffi::c_void;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use crate::call_gate::Gate;
 
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{
@@ -171,43 +143,23 @@ mod win {
     static PATCHES: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
     static REAL_BUTTON: AtomicUsize = AtomicUsize::new(0);
     static REAL_AXIS: AtomicUsize = AtomicUsize::new(0);
-    /// Our functions' calls in flight.
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     /// SDL3, held loaded (a reference of ours) while its entries are ours.
     static HELD: AtomicUsize = AtomicUsize::new(0);
-    /// Our functions pass every read straight on, touching nothing else of
-    /// sixm's: from unloading on.
-    static PASS: AtomicBool = AtomicBool::new(false);
+    /// The gate the swapped entries point into: way 0 the button read, 1 the
+    /// axis read.
+    static GATE: Mutex<Option<Gate>> = Mutex::new(None);
     /// A line for sixm's log, once.
     static NOTE: Mutex<Option<String>> = Mutex::new(None);
-
-    struct Call;
-    impl Call {
-        fn enter() -> Self {
-            ACTIVE.fetch_add(1, Ordering::AcqRel);
-            Self
-        }
-    }
-    impl Drop for Call {
-        fn drop(&mut self) {
-            ACTIVE.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
 
     /// The runner's SDL_GetGamepadButton, seeing nothing pressed while sixm
     /// holds the input.
     unsafe extern "C" fn held_button(pad: *mut c_void, button: i32) -> bool {
-        let _call = Call::enter();
         let real = REAL_BUTTON.load(Ordering::Acquire);
         if real == 0 {
             return false;
         }
         // SAFETY: SDL's own function, with the runner's arguments.
         let real = unsafe { std::mem::transmute::<usize, Button>(real) };
-        if PASS.load(Ordering::Acquire) {
-            // SAFETY: as above.
-            return unsafe { real(pad, button) };
-        }
         if crate::game_input::blocked() {
             return false;
         }
@@ -235,14 +187,9 @@ mod win {
 
     /// The runner's SDL_GetGamepadAxis, at rest while sixm holds the input.
     unsafe extern "C" fn held_axis(pad: *mut c_void, axis: i32) -> i16 {
-        let _call = Call::enter();
         let real = REAL_AXIS.load(Ordering::Acquire);
         if real == 0 {
             return 0;
-        }
-        if PASS.load(Ordering::Acquire) {
-            // SAFETY: SDL's own function, with the runner's arguments.
-            return unsafe { std::mem::transmute::<usize, Axis>(real)(pad, axis) };
         }
         if crate::game_input::blocked() {
             return 0;
@@ -353,11 +300,17 @@ mod win {
                     }
                 }
             }
-            if patches.is_empty() && HELD.load(Ordering::Acquire) == base {
-                PASS.store(false, Ordering::Release);
+            let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+            if patches.is_empty()
+                && HELD.load(Ordering::Acquire) == base
+                && gate.is_none()
+                && let Some(made) = Gate::new([button, axis])
+            {
+                made.open(0, held_button as *const c_void);
+                made.open(1, held_axis as *const c_void);
                 for (entry, ours, theirs) in [
-                    (button_entry, held_button as *const () as usize, button),
-                    (axis_entry, held_axis as *const () as usize, axis),
+                    (button_entry, made.entry(0), button),
+                    (axis_entry, made.entry(1), axis),
                 ] {
                     let slot = &*(entry as *const AtomicUsize);
                     if slot
@@ -371,6 +324,7 @@ mod win {
                     "pad: reading the runner's SDL3 pads; its button and axis reads held back while sixm holds the input ({} entries)",
                     patches.len()
                 ));
+                *gate = Some(made);
             }
             Ok(Sdl {
                 base,
@@ -404,13 +358,16 @@ mod win {
         }
     }
 
-    /// Puts SDL's table back, once no call of ours is in flight ([`undo`]),
-    /// and lets go of SDL3. If that cannot be done, keeps this copy of the
-    /// mod loaded, its functions passing every read straight on.
+    /// Closes the gate and waits until no call is in sixm or can reach it,
+    /// then puts SDL's table back and lets go of SDL3. A call still in sixm
+    /// after 2 s keeps this copy of the mod loaded.
     pub fn uninstall() {
-        // From here on, nothing of sixm's that unloading tears down is used.
-        PASS.store(true, Ordering::Release);
         *SDL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let quiet = GATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_none_or(|gate| gate.close(Duration::from_secs(2)));
         let patches: Vec<_> = PATCHES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -424,27 +381,25 @@ mod win {
                 (unsafe { &*(entry as *const AtomicUsize) }, ours, theirs)
             })
             .collect();
-        match undo(&slots, &ACTIVE, Duration::from_secs(2)) {
-            Undone::All => {
-                let held = HELD.swap(0, Ordering::AcqRel);
-                if held != 0 {
-                    // SAFETY: the reference taken in `find`; no entry is ours.
-                    unsafe { FreeLibrary(held as _) };
-                }
+        // One left pointing at the gate goes from it into SDL3: SDL3 stays.
+        if put_back(&slots) {
+            let held = HELD.swap(0, Ordering::AcqRel);
+            if held != 0 {
+                // SAFETY: the reference taken in `find`; no entry is ours.
+                unsafe { FreeLibrary(held as _) };
             }
-            Undone::Stuck => {
-                // Our functions stay reachable: this copy of the mod, and
-                // SDL3 with it, stay loaded.
-                let mut module = std::ptr::null_mut();
-                // SAFETY: pins the module our functions are in.
-                unsafe {
-                    GetModuleHandleExW(
-                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                        held_button as *const () as *const u16,
-                        &mut module,
-                    )
-                };
-            }
+        }
+        if !quiet {
+            // A call is still in sixm: this copy of the mod stays loaded.
+            let mut module = std::ptr::null_mut();
+            // SAFETY: pins the module our functions are in.
+            unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    held_button as *const () as *const u16,
+                    &mut module,
+                )
+            };
         }
     }
 }
@@ -474,53 +429,18 @@ mod tests {
     }
 
     #[test]
-    fn the_table_is_put_back_and_our_calls_waited_for() {
+    fn the_table_is_put_back_except_an_entry_swapped_after_us() {
         let (button, axis) = (AtomicUsize::new(1), AtomicUsize::new(2));
-        let active = AtomicUsize::new(0);
-        let patches = [(&button, 1, 10), (&axis, 2, 20)];
-        assert_eq!(
-            undo(&patches, &active, Duration::from_millis(50)),
-            Undone::All
-        );
+        assert!(put_back(&[(&button, 1, 10), (&axis, 2, 20)]));
         assert_eq!(
             (button.load(Ordering::Relaxed), axis.load(Ordering::Relaxed)),
             (10, 20)
         );
-
-        // A call of ours that ends while unloading waits for it.
-        let (button, axis) = (AtomicUsize::new(1), AtomicUsize::new(2));
-        let patches = [(&button, 1, 10), (&axis, 2, 20)];
-        active.store(1, Ordering::Release);
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(30));
-                active.store(0, Ordering::Release);
-            });
-            assert_eq!(undo(&patches, &active, Duration::from_secs(2)), Undone::All);
-        });
-    }
-
-    #[test]
-    fn a_table_that_cannot_be_put_back_at_once_keeps_us_loaded() {
-        // Swapped again after us: left as it is, and ours may still be called.
+        // Swapped again after us: left as it is, the other still put back.
         let (button, axis) = (AtomicUsize::new(99), AtomicUsize::new(2));
-        let active = AtomicUsize::new(0);
-        let patches = [(&button, 1, 10), (&axis, 2, 20)];
-        assert_eq!(
-            undo(&patches, &active, Duration::from_millis(50)),
-            Undone::Stuck
-        );
+        assert!(!put_back(&[(&button, 1, 10), (&axis, 2, 20)]));
         assert_eq!(button.load(Ordering::Relaxed), 99, "not ours to write over");
-        assert_eq!(axis.load(Ordering::Relaxed), 20, "the other is put back");
-
-        // A call of ours that does not end in time.
-        let button = AtomicUsize::new(1);
-        active.store(1, Ordering::Release);
-        assert_eq!(
-            undo(&[(&button, 1, 10)], &active, Duration::from_millis(50)),
-            Undone::Stuck
-        );
-        assert_eq!(button.load(Ordering::Relaxed), 10);
+        assert_eq!(axis.load(Ordering::Relaxed), 20);
     }
 
     #[test]

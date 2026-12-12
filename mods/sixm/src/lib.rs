@@ -83,6 +83,8 @@ mod stats;
 mod takeoff;
 mod titlecrash;
 mod scene;
+#[cfg(windows)]
+mod call_gate;
 mod sdl_pad;
 mod skin;
 mod story;
