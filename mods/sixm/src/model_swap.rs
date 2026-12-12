@@ -449,6 +449,35 @@ pub(super) fn drain_orphans(m: &Mod) {
     }
 }
 
+/// At unload there are no more ticks to wait for: every in-flight swap is
+/// probed now (whatever its probe pacing), a replacement already in the pool is
+/// retired, and the list is emptied. A replacement the game has not created yet
+/// cannot be found any more; that is logged.
+pub(super) fn resolve_orphans_at_unload(m: &Mod) {
+    let batch = std::mem::take(&mut *ORPHAN_SWAPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let missed = resolve_at_unload(batch, |sw| claim_swap_ped(m, sw, None), |g| retire_for_swap(m, g));
+    if missed > 0 {
+        m.log(&format!("model_swap unload unresolved={missed}"));
+    }
+}
+
+/// Returns how many swaps had no replacement to retire.
+fn resolve_at_unload(
+    batch: Vec<PendingSwap>,
+    mut claim: impl FnMut(&mut PendingSwap) -> Option<Guid>,
+    mut retire: impl FnMut(Guid),
+) -> usize {
+    let mut missed = 0;
+    for mut swap in batch {
+        swap.proof.next_probe = None;
+        match claim(&mut swap) {
+            Some(g) => retire(g),
+            None => missed += 1,
+        }
+    }
+    missed
+}
+
 pub(super) fn has_pending_player_ped(p: &Puppet, g: Guid, model: u64, at: Vector3) -> bool {
     p.pending_swap
         .as_ref()
@@ -949,6 +978,45 @@ pub(super) fn step_model_swap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn orphan(model: u64) -> PendingSwap {
+        PendingSwap {
+            target_model: model,
+            at: Vector3::new(1.0, 2.0, 3.0),
+            since: Instant::now(),
+            used_preset: false,
+            retried_plain: false,
+            proof: Default::default(),
+        }
+    }
+
+    #[test]
+    fn unload_between_creation_and_claim_retires_the_replacement() {
+        let _ = ORPHAN_SWAPS.lock().map(|mut o| o.clear());
+        // A player leaves (or the mod unloads) after CREATE_PED, before the
+        // first claim: the swap goes to the orphan list, which only a tick drains.
+        let mut created = orphan(0x11);
+        created.proof.next_probe = Some(Instant::now() + Duration::from_secs(60));
+        stash_orphan(Some(created));
+        stash_orphan(Some(orphan(0x22)));
+        let batch = std::mem::take(&mut *ORPHAN_SWAPS.lock().unwrap());
+        let mut probed = Vec::new();
+        let mut retired = Vec::new();
+        let missed = resolve_at_unload(
+            batch,
+            |sw| {
+                // Probed now, though its pacing said wait.
+                assert!(sw.proof.next_probe.is_none());
+                probed.push(sw.target_model);
+                (sw.target_model == 0x11).then_some(Guid { low: 0x5151, high: 0 })
+            },
+            |g| retired.push(g),
+        );
+        assert_eq!(probed, vec![0x11, 0x22]);
+        assert_eq!(retired, vec![Guid { low: 0x5151, high: 0 }], "the created replacement stayed behind");
+        assert_eq!(missed, 1);
+        assert!(ORPHAN_SWAPS.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn deferred_plain_retry_waits_a_bounded_time_then_falls_back() {

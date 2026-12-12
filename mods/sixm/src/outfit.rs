@@ -40,6 +40,11 @@ const FIRST_BYTES: [(usize, [u8; 8]); 4] = [
 
 /// The most items sent or put on.
 const MOST: usize = queue::MAX_LOOKS_ITEMS;
+/// Most items one look puts on the wire. Older clients inspect at most 32 and
+/// take old clothes off only once the whole list is confirmed, so a longer list
+/// would leave them stuck on the old look. Until support for more is negotiated,
+/// a look over this limit is not sent (as on main) and the last one stands.
+const WIRE_ITEMS: usize = 32;
 /// Wire cap on `LookVariants::pairs` so older 32-cap servers and clients keep
 /// colour variants and `preset` intact instead of dropping the whole payload.
 const WIRE_VARIANT_PAIRS: usize = 32;
@@ -191,7 +196,7 @@ fn worn_slots(m: &Mod, ped: Guid) -> Option<Vec<(u32, u32)>> {
             if hash != 0 && !items.contains(&(slot, hash)) && wearing(m, ped, hash)? {
                 items.push((slot, hash));
                 // Partial wardrobes must not cause removal of omitted garments.
-                if items.len() > MOST { return None; }
+                if items.len() > WIRE_ITEMS { return None; }
             }
         }
     }
@@ -620,7 +625,7 @@ fn merge_sources(inv:Option<Vec<u32>>, render:Option<&[u32]>, last:Option<&[u32]
         }
     }
     items.sort_unstable(); items.dedup();
-    if items.len()>MOST {return (None,Vec::new());}
+    if items.len()>WIRE_ITEMS {return (None,Vec::new());}
     (Some(items),off)
 }
 
@@ -720,7 +725,7 @@ mod tests {
         assert_eq!(merge_sources(None,Some(&visible),Some(&[10]),&[],|_|None).0,Some(vec![7,8,10]));
         assert_eq!(merge_sources(Some(vec![8]),None,Some(&[10]),&[],|_|None).0,Some(vec![8,10]));
         assert_eq!(merge_sources(None,None,Some(&[10]),&[10],|_|Some(false)),(None,vec![]));
-        assert_eq!(merge_sources(Some((1..=MOST as u32).collect()),Some(&[100]),None,&[],|_|None).0,None);
+        assert_eq!(merge_sources(Some((1..=WIRE_ITEMS as u32).collect()),Some(&[100]),None,&[],|_|None).0,None);
     }
     #[test]
     fn visible_equipment_survives_an_unknown_named_variant() {
@@ -868,20 +873,48 @@ mod tests {
         assert_eq!(q.pending_for_ped(ped), 3);
     }
 
+    /// What an older client does with a look: it inspects at most 32 items and
+    /// takes the old clothes off only once every listed item is confirmed on.
+    fn legacy_takes_old_clothes_off(items: &[u32]) -> bool {
+        items.len() <= 32
+    }
+
     #[test]
-    fn forty_eight_item_variants_reach_thirty_two_cap_reader_with_preset_intact() {
+    fn a_large_look_never_strands_a_legacy_client_on_the_old_one() {
+        let old: Vec<u32> = (100..110).collect();
+        // The wardrobe grows to 40 items: over the wire limit, nothing is sent
+        // and the old look stands for every client (main's behaviour).
+        let large: Vec<u32> = (1..=40).collect();
+        let (sent, _) = merge_sources(Some(large), None, Some(&old), &[], |_| Some(false));
+        assert_eq!(sent, None, "a look a legacy client could never confirm went out");
+        // A look within the limit replaces it. Its first send also lists the old
+        // items once, as evidence they came off (still within the limit); the
+        // next is the new look alone. Every list sent fits an older client.
+        let fits: Vec<u32> = (1..=20).collect();
+        let (first, off) = merge_sources(Some(fits.clone()), None, Some(&old), &[], |_| Some(false));
+        let first = first.expect("a look within the limit is sent");
+        assert_eq!(off, old);
+        assert!(first.len() <= WIRE_ITEMS && legacy_takes_old_clothes_off(&first));
+        let (second, _) = merge_sources(Some(fits.clone()), None, Some(&first), &old, |_| Some(false));
+        let second = second.expect("the new look alone");
+        assert_eq!(second, fits);
+        assert!(legacy_takes_old_clothes_off(&second));
+    }
+
+    #[test]
+    fn a_full_wire_look_reaches_a_thirty_two_cap_reader_with_preset_intact() {
         let model = 0x2_0000_0042u64;
-        let items: Vec<u32> = (1..=MOST as u32).collect();
-        let pairs: Vec<(u32, u32)> = (1..=MOST as u32).map(|i| (i, 1000 + i)).collect();
+        let items: Vec<u32> = (1..=WIRE_ITEMS as u32).collect();
+        let pairs: Vec<(u32, u32)> = (1..=WIRE_ITEMS as u32).map(|i| (i, 1000 + i)).collect();
         let preset = Some(0x55aa_1234);
 
         let mut capture = Capture::default();
         assert!(capture.model_ready(model));
         let (captured_items, captured_pairs) = capture
             .sampled(Some(items.clone()), Some(pairs))
-            .expect("48-item outfit captured");
-        assert_eq!(captured_items.len(), 48);
-        assert_eq!(captured_pairs.len(), 48);
+            .expect("32-item outfit captured");
+        assert_eq!(captured_items.len(), WIRE_ITEMS);
+        assert_eq!(captured_pairs.len(), WIRE_ITEMS);
 
         let wire = wire_look_variants(model, captured_pairs, preset).expect("wire variants");
         assert_eq!(wire.pairs.len(), WIRE_VARIANT_PAIRS);
@@ -922,11 +955,11 @@ mod tests {
             }
             assert!(
                 Instant::now() < wait_until,
-                "32-cap observer did not receive 48-item look + capped variants with preset"
+                "32-cap observer did not receive the full look with its variants and preset"
             );
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(observed.looks[&sender_id].len(), 48);
+        assert_eq!(observed.looks[&sender_id].len(), WIRE_ITEMS);
         assert_eq!(observed.look_variants[&sender_id].pairs.len(), 32);
         assert_eq!(observed.look_variants[&sender_id].preset, preset);
         sender.close();

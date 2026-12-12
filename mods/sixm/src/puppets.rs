@@ -1215,7 +1215,12 @@ pub(crate) fn collect_retired(m: &Mod) {
 }
 
 /// No more ticks after unload: restore pending entities and release safe ownership.
-pub(crate) fn finish_unload(m: &Mod) { bury(m, true); }
+/// Swaps still waiting for their replacement are resolved first, so what
+/// they created is retired with the rest.
+pub(crate) fn finish_unload(m: &Mod) {
+    model_swap::resolve_orphans_at_unload(m);
+    bury(m, true);
+}
 
 fn bury(m: &Mod, unloading: bool) {
     let _freeze = crate::Freeze(m, "bury", Instant::now());
