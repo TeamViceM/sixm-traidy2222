@@ -2,6 +2,8 @@
 //! map, makes a car and goes back to a saved place. `mod where` in the
 //! console says where you are. The guide: docs/modding/native-mods.md.
 
+use std::sync::atomic::{AtomicI32, Ordering};
+
 use larp_mod_api::{Args, Guid, Mod, Tone, Vector3, game, larp_mod, menu::Menu, natives as n, vk};
 
 larp_mod!("example-native-mod", main);
@@ -14,11 +16,13 @@ const STYLE: u32 = 0x1936_5607;
 /// type of the box the new entity's id goes into. With 0 the game crashes later.
 const ID_BOX: u64 = 0x8000_0004;
 
+/// Our marker on the map, 0 for none: kept here so that unloading finds it.
+static MARKER: AtomicI32 = AtomicI32::new(0);
+
 fn main(m: Mod) {
     let t = m.clone();
     let mut menu = Menu::new("Example mod").key(vk::F6);
     let mut saved: Option<Vector3> = None;
-    let mut marker: Option<i32> = None;
     let mut car_wanted = false;
     m.on_tick(move || {
         let t = &t;
@@ -27,10 +31,8 @@ fn main(m: Mod) {
             if ui.button("Save and mark this place")
                 && let Some(at) = game::coords(t, me)
             {
-                if let Some(old) = marker.take() {
-                    remove_marker(t, old);
-                }
-                marker = add_marker(t, at);
+                remove_marker(t);
+                add_marker(t, at);
                 saved = Some(at);
                 ui.status("On your map now", Tone::Good);
             }
@@ -50,6 +52,10 @@ fn main(m: Mod) {
         }
     });
 
+    // Swapped for a new build, or taken out: leave no marker behind.
+    let u = m.clone();
+    m.on_unload(move || remove_marker(&u));
+
     let c = m.clone();
     m.on_command("where", move |_| match game::player_ped(&c).and_then(|p| game::coords(&c, p)) {
         Some(at) => c.reply(&format!("{:.1} {:.1} {:.1}", at.x, at.y, at.z)),
@@ -57,14 +63,18 @@ fn main(m: Mod) {
     });
 }
 
-fn add_marker(m: &Mod, at: Vector3) -> Option<i32> {
-    let handle = m.call(n::BLIP_ADD_FOR_COORDS, &Args::new().int(STYLE as i32).vector(at))?.int();
-    (handle != 0).then_some(handle)
+fn add_marker(m: &Mod, at: Vector3) {
+    if let Some(r) = m.call(n::BLIP_ADD_FOR_COORDS, &Args::new().int(STYLE as i32).vector(at)) {
+        MARKER.store(r.int(), Ordering::Relaxed);
+    }
 }
 
-fn remove_marker(m: &Mod, mut handle: i32) {
-    // This one takes a pointer to the handle and clears it.
-    m.call(n::REMOVE_BLIP, &Args::new().ptr(&mut handle));
+fn remove_marker(m: &Mod) {
+    let mut handle = MARKER.swap(0, Ordering::Relaxed);
+    if handle != 0 {
+        // This one takes a pointer to the handle and clears it.
+        m.call(n::REMOVE_BLIP, &Args::new().ptr(&mut handle));
+    }
 }
 
 /// Asks for a car 5 m ahead of `me`; `None` while its model still loads.

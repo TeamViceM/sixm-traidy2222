@@ -61,7 +61,7 @@ fn main(m: Mod) {
 |---|---|
 | `on_tick(fn)` | runs each frame; natives work here |
 | `on_command(name, fn)`, `reply(text)` | `mod <name>` in the console; natives work here too |
-| `on_unload(fn)` | before your DLL is swapped or removed: stop your threads, take back what you changed |
+| `on_unload(fn)` | before your DLL is swapped or removed: stop your threads, take back what you changed. Natives work here too |
 | `call(hash, &Args)` | calls a native |
 | `menu::Menu` | a menu for keyboard and pad: buttons, switches, numbers, submenus |
 | `notify`, `show_panel`, `hide_panel` | text on the screen |
@@ -131,7 +131,7 @@ mod call GET_ENTITY_COORDS g:<low>,<high> b:1
   `CREATE_VEHICLE` does.
 - **The `NETWORK_` natives mostly do nothing.** This build has no online mode.
 - **The control natives don't see keys.** Use `key_pressed` and `pad`.
-- **Natives only run in a tick or a command.** From another thread you get `None`.
+- **Natives only run in a tick, a command or `on_unload`.** From another thread you get `None`.
 
 ### Found out what one does?
 
