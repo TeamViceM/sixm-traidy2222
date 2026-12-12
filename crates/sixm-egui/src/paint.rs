@@ -172,6 +172,31 @@ fn apply(
     }
 }
 
+/// Each changed texture handed to `send`, which tells whether it went out
+/// (false: not now, kept for a later frame). Those that did are taken off
+/// `changed` only once their frame is on the queue ([`settle`]): an error
+/// stops the lot and leaves `changed` as it was, so a frame that fails sends
+/// them all again.
+fn send_changes<E>(
+    changed: &HashSet<TextureId>,
+    mut send: impl FnMut(TextureId) -> Result<bool, E>,
+) -> Result<Vec<TextureId>, E> {
+    let mut sent = Vec::new();
+    for &id in changed {
+        if send(id)? {
+            sent.push(id);
+        }
+    }
+    Ok(sent)
+}
+
+/// Takes the textures a frame sent off `changed`, once it is on the queue.
+fn settle(changed: &mut HashSet<TextureId>, sent: &[TextureId]) {
+    for id in sent {
+        changed.remove(id);
+    }
+}
+
 type Compile = unsafe extern "system" fn(
     *const c_void,
     usize,
@@ -784,26 +809,19 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
         // frame's reset finds it closed.
         let mut open = Recording(Some(g.list.clone()));
 
-        // Taken off `changed` only once this frame has gone to the queue: a
-        // frame that fails sends them again, and one not sent for want of a
-        // free view is tried again next frame.
-        let mut sent = Vec::new();
-        for &id in changed.iter() {
-            match images.get(&id) {
-                Some(image) => {
-                    if g.send(index, id, image).map_err(text)? {
-                        sent.push(id);
-                    }
+        // A texture not sent for want of a free view is tried again next
+        // frame; all of them, if this frame fails before it is on the queue.
+        let sent = send_changes(changed, |id| match images.get(&id) {
+            Some(image) => g.send(index, id, image),
+            None => {
+                if let Some(old) = g.textures.remove(&id) {
+                    g.slots[index].sent.push(old.resource);
+                    g.slots[index].freed.push(old.place);
                 }
-                None => {
-                    if let Some(old) = g.textures.remove(&id) {
-                        g.slots[index].sent.push(old.resource);
-                        g.slots[index].freed.push(old.place);
-                    }
-                    sent.push(id);
-                }
+                Ok(true)
             }
-        }
+        })
+        .map_err(text)?;
 
         // Every mesh in one vertex and one index buffer.
         let (mut vertices, mut indices) = (Vec::<Vertex>::new(), Vec::<u32>::new());
@@ -914,9 +932,9 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
         g.list.Close().map_err(text)?;
         let list = g.list.cast::<ID3D12CommandList>().map_err(text)?;
         queue.ExecuteCommandLists(&[Some(list)]);
-        for id in sent {
-            changed.remove(&id);
-            if let Some(t) = g.textures.get_mut(&id) {
+        settle(changed, &sent);
+        for id in &sent {
+            if let Some(t) = g.textures.get_mut(id) {
                 t.filled = true;
             }
         }
@@ -936,5 +954,63 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
         g.slots[index].done = g.next;
         crate::DRAWN.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(n: u64) -> HashSet<TextureId> {
+        (0..n).map(TextureId::Managed).collect()
+    }
+
+    #[test]
+    fn a_failed_upload_midway_keeps_every_change() {
+        let mut changed = ids(3);
+        let mut tried = 0;
+        let result = send_changes(&changed, |_| {
+            tried += 1;
+            if tried == 2 {
+                Err("upload failed")
+            } else {
+                Ok(true)
+            }
+        });
+        assert_eq!(result, Err("upload failed"));
+        assert_eq!(changed, ids(3), "nothing settled");
+        // The next frame sends them all.
+        let sent = send_changes(&changed, |_| Ok::<_, ()>(true)).unwrap();
+        settle(&mut changed, &sent);
+        assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn a_frame_failing_after_its_uploads_sends_them_again() {
+        let mut changed = ids(2);
+        let sent = send_changes(&changed, |_| Ok::<_, ()>(true)).unwrap();
+        assert_eq!(sent.len(), 2);
+        // The frame fails before it is on the queue: not settled.
+        assert_eq!(changed, ids(2));
+        let sent = send_changes(&changed, |_| Ok::<_, ()>(true)).unwrap();
+        settle(&mut changed, &sent);
+        assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn a_resize_without_a_free_view_waits_for_one() {
+        let mut changed = ids(3);
+        let full = TextureId::Managed(1);
+        let sent = send_changes(&changed, |id| Ok::<_, ()>(id != full)).unwrap();
+        settle(&mut changed, &sent);
+        assert_eq!(changed, HashSet::from([full]), "kept for later");
+        // Still none free: still kept.
+        let sent = send_changes(&changed, |_| Ok::<_, ()>(false)).unwrap();
+        settle(&mut changed, &sent);
+        assert_eq!(changed, HashSet::from([full]));
+        // One freed.
+        let sent = send_changes(&changed, |_| Ok::<_, ()>(true)).unwrap();
+        settle(&mut changed, &sent);
+        assert!(changed.is_empty());
     }
 }
