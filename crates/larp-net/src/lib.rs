@@ -33,7 +33,7 @@ pub mod tls;
 
 pub use client::{Client, Event, Farewell, HISTORY, View};
 pub use identity::Identity;
-pub use proto::{Bundle, MAX_POSE, DriverInputs, EntityRef, Impact, ImpactKind, NO_SEAT, PARKED_TAG, ResourceRef, NetObject, VehiclePaint, ObjectKind, PlayerInfo, PlayerState, World, flags};
+pub use proto::{Bundle, DriverInputs, EntityRef, Impact, ImpactKind, MAX_POSE, MAX_RADIO_TRACK_TIME_MS, MAX_VEHICLE_LOOKS_PARTS, NO_SEAT, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, RADIO_ENABLED, RADIO_HAS_TRACK, ResourceRef, UNRESOLVED_SEAT_PARENT, VEHICLE_LOOKS_SLOT_LIVERY, VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, VEHICLE_LOOKS_SLOT_PAINT_SECONDARY, VEHICLE_LOOKS_SLOT_PAINT_TERTIARY, VEHICLE_LOOKS_SLOT_PAINT_TRIM, VEHICLE_LOOKS_SLOT_STICKER, VehicleLooks, VehiclePaint, VehicleRadio, World, flags, order_vehicle_looks_parts};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -898,6 +898,122 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_looks_relays_revisions_legacy_paint_and_late_joiner_baselines() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let a = join("Looks owner");
+        let b = join("Looks observer");
+        let owner = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        assert!(a.view().vehicle_looks);
+        wait_for(&a, |v| v.players.len() == 1);
+
+        // 1. Manual car: full looks + derived 4-slot legacy paint + mid-drive revision.
+        a.spawn_object(ObjectKind::Vehicle, 0x3d45, [0.0; 3], 0.0);
+        let car = wait_for(&b, |v| !v.objects.is_empty()).objects.into_values().next().unwrap();
+        assert_eq!(car.owner, owner);
+        let v1 = VehicleLooks {
+            version: 1,
+            model: car.model,
+            kit: 42,
+            preset: 0xC091,
+            parts: vec![
+                (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 10),
+                (VEHICLE_LOOKS_SLOT_PAINT_SECONDARY, 11),
+                (VEHICLE_LOOKS_SLOT_PAINT_TERTIARY, 12),
+                (VEHICLE_LOOKS_SLOT_PAINT_TRIM, 13),
+                (VEHICLE_LOOKS_SLOT_LIVERY, 14),
+                (0x8cb8_1681, 15),
+            ],
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        };
+        a.vehicle_looks(car.id, v1.clone());
+        let seen_v1 = wait_for(&b, |v| v.objects.get(&car.id).is_some_and(|o| o.looks.is_some()));
+        assert_eq!(seen_v1.objects[&car.id].looks, Some(v1.canonicalized()));
+        assert_eq!(seen_v1.objects[&car.id].paint, Some(VehiclePaint { kit: 42, slots: [10, 11, 12, 13] }));
+
+        // Mid-drive revision v2 updates both looks and legacy paint.
+        let mut v2 = v1.clone();
+        v2.version = 2;
+        v2.parts[0] = (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 99);
+        a.vehicle_looks(car.id, v2.clone());
+        let seen_v2 = wait_for(&b, |v| {
+            v.objects.get(&car.id).and_then(|o| o.looks.as_ref()).is_some_and(|l| l.version == 2)
+        });
+        assert_eq!(seen_v2.objects[&car.id].looks, Some(v2.canonicalized()));
+        assert_eq!(seen_v2.objects[&car.id].paint, Some(VehiclePaint { kit: 42, slots: [99, 11, 12, 13] }));
+
+        // 2. Parked traffic car and moving traffic driver Ped carry looks too.
+        a.share(ObjectKind::Vehicle, 0x7777, [5.0, 0.0, 0.0], 0.0, PARKED_TAG | 1);
+        let parked_id = wait_for(&b, |v| v.objects.values().any(|o| o.tag == (PARKED_TAG | 1)))
+            .objects.values().find(|o| o.tag == (PARKED_TAG | 1)).unwrap().id;
+        let parked_looks = VehicleLooks {
+            version: 1,
+            model: 0x7777,
+            kit: 7,
+            preset: 8,
+            parts: vec![(VEHICLE_LOOKS_SLOT_LIVERY, 90)],
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        };
+        a.vehicle_looks(parked_id, parked_looks.clone());
+        wait_for(&b, |v| v.objects.get(&parked_id).and_then(|o| o.looks.as_ref()) == Some(&parked_looks.canonicalized()));
+
+        a.share(ObjectKind::Ped, 0x1111, [10.0, 0.0, 0.0], 0.0, 5);
+        let npc_id = wait_for(&b, |v| v.objects.values().any(|o| o.kind == ObjectKind::Ped))
+            .objects.values().find(|o| o.kind == ObjectKind::Ped).unwrap().id;
+        let traffic_looks = VehicleLooks {
+            version: 1,
+            model: 0x5555,
+            kit: 12,
+            preset: 0x9012,
+            parts: vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0x4444)],
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        };
+        a.vehicle_looks(npc_id, traffic_looks.clone());
+        wait_for(&b, |v| v.objects.get(&npc_id).and_then(|o| o.looks.as_ref()) == Some(&traffic_looks.canonicalized()));
+
+        // 3. Enrolled street vehicle keeps looks hidden until the first state baseline arrives.
+        let session = a.enrollment_session().unwrap();
+        a.enroll_street(session, 1, 0x4444, [15.0, 0.0, 0.0], 0.0);
+        let street_id = wait_for(&a, |v| v.objects.values().any(|o| o.street.is_some()))
+            .objects.values().find(|o| o.street.is_some()).unwrap().id;
+        let street_looks = VehicleLooks {
+            version: 1,
+            model: 0x4444,
+            kit: 3,
+            preset: 0x44,
+            parts: vec![(VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x1234)],
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        };
+        a.vehicle_looks(street_id, street_looks.clone());
+        wait_for(&a, |v| v.objects.get(&street_id).and_then(|o| o.looks.as_ref()) == Some(&street_looks.canonicalized()));
+        assert!(!b.view().objects.contains_key(&street_id));
+        a.send_object_state(street_id, PlayerState { seq: 1, vehicle: 0x4444, pos: [15.0, 0.0, 0.0], ..Default::default() });
+        let street_seen = wait_for(&b, |v| v.objects.contains_key(&street_id));
+        assert_eq!(street_seen.objects[&street_id].looks, Some(street_looks.canonicalized()));
+
+        // 4. Late joiner receives all baselines with full looks in Welcome.
+        let c = join("Late looks observer");
+        let late = wait_for(&c, |v| {
+            v.objects.contains_key(&car.id)
+                && v.objects.contains_key(&parked_id)
+                && v.objects.contains_key(&npc_id)
+                && v.objects.contains_key(&street_id)
+        });
+        assert_eq!(late.objects[&car.id].looks, Some(v2.canonicalized()));
+        assert_eq!(late.objects[&parked_id].looks, Some(parked_looks.canonicalized()));
+        assert_eq!(late.objects[&npc_id].looks, Some(traffic_looks.canonicalized()));
+        assert_eq!(late.objects[&street_id].looks, Some(street_looks.canonicalized()));
+    }
+
+    #[test]
     fn observer_follows_new_object_owner_even_when_its_sender_sequence_is_lower() {
         let (_rt, _server, addr) = serve();
         let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
@@ -1370,5 +1486,92 @@ mod tests {
         assert_eq!(vb.object_states[&oid].0.aim[1], 257.0);
 
         drop((a, b));
+    }
+
+    /// Car radio datagrams reach nearby peers in the same zone for both a
+    /// player's own car and a shared vehicle, enforcing ownership and zones.
+    #[test]
+    fn radio_reaches_nearby_peers_and_enforces_ownership_and_zones() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let near = Client::connect(&addr, "near", Identity::generate().unwrap()).unwrap();
+        let far = Client::connect(&addr, "far", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 2).id.unwrap();
+        wait_for(&near, |v| v.players.len() == 2);
+        let ifar = wait_for(&far, |v| v.players.len() == 2).id.unwrap();
+
+        let drive_a = PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            vehicle: 0xABC,
+            seat: -1,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            ..PlayerState::default()
+        };
+        a.send_state(drive_a);
+        near.send_state(PlayerState { seq: 1, pos: [15.0, 0.0, 0.0], ..PlayerState::default() });
+        far.send_state(PlayerState { seq: 1, pos: [server::RELEVANT + 200.0, 0.0, 0.0], ..PlayerState::default() });
+        wait_for(&a, |v| v.states.len() == 2);
+        wait_for(&near, |v| v.states.contains_key(&ia));
+
+        let song = VehicleRadio {
+            flags: RADIO_ENABLED | RADIO_HAS_TRACK,
+            station_hash: 0x1111_2222,
+            track_list_hash: 0x3333_4444,
+            track_sound_hash: 0x5555_6666,
+            track_time_ms: 12_500,
+        };
+        // Absurd track timestamp is dropped by the server relay.
+        let absurd = VehicleRadio { track_time_ms: u32::MAX, ..song };
+        a.send_radio(EntityRef::Player(0), 1, absurd);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!near.view().player_radios.contains_key(&ia), "absurd track_time_ms dropped");
+
+        // Player car radio: sender passes 0 and server stamps ia.
+        a.send_radio(EntityRef::Player(0), 2, song);
+        let vn = wait_for(&near, |v| v.player_radios.contains_key(&ia));
+        assert_eq!(vn.player_radios[&ia].0, 2);
+        assert_eq!(vn.player_radios[&ia].1, song);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!far.view().player_radios.contains_key(&ia), "far peer out of range");
+
+        // Shared vehicle radio: owner relays; non-owner spoof is dropped.
+        a.spawn_object(ObjectKind::Vehicle, 0xABC, [5.0, 0.0, 0.0], 0.0);
+        let car_id = wait_for(&near, |v| !v.objects.is_empty()).objects.keys().next().copied().unwrap();
+        a.send_radio(EntityRef::Object(car_id), 10, song);
+        let vn = wait_for(&near, |v| v.object_radios.contains_key(&car_id));
+        assert_eq!(vn.object_radios[&car_id].1, song);
+
+        let spoof = VehicleRadio { station_hash: 0xDEAD_BEEF, ..song };
+        near.send_radio(EntityRef::Object(car_id), 11, spoof);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!a.view().object_radios.contains_key(&car_id), "non-owner radio spoof dropped");
+
+        // Zone isolation: a peer in another zone never sees zone 0 radio.
+        assert!(server.handle().set_zone(ifar, 2));
+        far.send_state(PlayerState { seq: 2, pos: [5.0, 0.0, 0.0], ..PlayerState::default() });
+        std::thread::sleep(Duration::from_millis(100));
+        let song2 = VehicleRadio { station_hash: 0x7777_8888, ..song };
+        a.send_radio(EntityRef::Player(0), 3, song2);
+        let vn = wait_for(&near, |v| v.player_radios.get(&ia).is_some_and(|r| r.0 == 3));
+        assert_eq!(vn.player_radios[&ia].1, song2);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!far.view().player_radios.contains_key(&ia), "other zone stays isolated");
+
+        // Stopping driving (riding as a passenger) clears player_radios and blocks new relays.
+        a.send_state(PlayerState {
+            seq: 2,
+            pos: [0.0, 0.0, 0.0],
+            vehicle: 0xABC,
+            seat: 0,
+            flags: flags::IN_VEHICLE,
+            ..PlayerState::default()
+        });
+        wait_for(&near, |v| !v.player_radios.contains_key(&ia));
+        a.send_radio(EntityRef::Player(0), 4, song);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!near.view().player_radios.contains_key(&ia), "passenger cannot publish player radio");
+
+        drop((a, near, far, server));
     }
 }

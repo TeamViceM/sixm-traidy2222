@@ -34,6 +34,7 @@ mod native_guards;
 mod native_task_order;
 mod damage;
 mod paint_factory;
+mod vehicle_looks;
 mod vehicle_paint;
 mod directory;
 mod carinput;
@@ -64,6 +65,7 @@ mod pool;
 // a puppet of the same rig.
 mod pose;
 mod puppets;
+mod radio;
 mod keys;
 mod ride;
 #[cfg(windows)]

@@ -1,3 +1,4 @@
+// Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), crates/gottwoapples-game/src/vehicle.rs, by TideOPL, GPL-3.0-or-later.
 //! What client and server say.
 //!
 //! Reliable messages go on one bidirectional stream per client, each a
@@ -270,12 +271,183 @@ pub struct NetObject {
     pub paint_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paint: Option<VehiclePaint>,
+    /// Advances on every ownership handoff, so A, then B, then A again are
+    /// three periods: a late car radio datagram from the first is told apart.
+    /// Older servers leave it 0; older clients ignore it.
+    #[serde(default)]
+    pub owner_epoch: u32,
+    /// Versioned full vehicle appearance (kit, preset, up to 64 fitted mod items).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looks: Option<VehicleLooks>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VehiclePaint {
     pub kit: u32,
     pub slots: [u32; 4],
+}
+
+/// Maximum fitted vehicle mod items carried in [`VehicleLooks::parts`].
+pub const MAX_VEHICLE_LOOKS_PARTS: usize = 64;
+
+/// Verified 1.0.2.1 vehicle mod slot hashes prioritized first during canonicalization
+/// so paint and livery are never truncated above [`MAX_VEHICLE_LOOKS_PARTS`].
+pub const VEHICLE_LOOKS_SLOT_PAINT_PRIMARY: u32 = 0xFDB5_08CB;
+pub const VEHICLE_LOOKS_SLOT_PAINT_SECONDARY: u32 = 0x9685_3611;
+pub const VEHICLE_LOOKS_SLOT_PAINT_TERTIARY: u32 = 0x5A3D_8325;
+pub const VEHICLE_LOOKS_SLOT_PAINT_TRIM: u32 = 0x32A8_7BF6;
+pub const VEHICLE_LOOKS_SLOT_LIVERY: u32 = 0x805D_8F10;
+pub const VEHICLE_LOOKS_SLOT_STICKER: u32 = 0x22C1_0B34;
+
+const PRIORITY_VEHICLE_LOOK_SLOTS: [u32; 6] = [
+    VEHICLE_LOOKS_SLOT_PAINT_PRIMARY,
+    VEHICLE_LOOKS_SLOT_PAINT_SECONDARY,
+    VEHICLE_LOOKS_SLOT_PAINT_TERTIARY,
+    VEHICLE_LOOKS_SLOT_PAINT_TRIM,
+    VEHICLE_LOOKS_SLOT_LIVERY,
+    VEHICLE_LOOKS_SLOT_STICKER,
+];
+
+fn default_true() -> bool {
+    true
+}
+
+/// Canonicalizes installed vehicle `(slot_hash, item_hash)` pairs: drops zero items,
+/// deduplicates by `item_hash`, orders paint and livery slots first followed by
+/// deterministic `(slot, item)` order, and caps to [`MAX_VEHICLE_LOOKS_PARTS`].
+///
+/// Returns `(ordered_parts, complete)` where `complete` is `true` iff no valid parts
+/// were truncated.
+pub fn order_vehicle_looks_parts(
+    parts: impl IntoIterator<Item = (u32, u32)>,
+) -> (Vec<(u32, u32)>, bool) {
+    let mut all: Vec<(u32, u32)> = Vec::new();
+    for (slot, item) in parts {
+        if item != 0 && !all.iter().any(|&(_, i)| i == item) {
+            all.push((slot, item));
+        }
+    }
+    let rank = |slot: u32| {
+        PRIORITY_VEHICLE_LOOK_SLOTS
+            .iter()
+            .position(|&s| s == slot)
+            .unwrap_or(PRIORITY_VEHICLE_LOOK_SLOTS.len())
+    };
+    all.sort_by_key(|&(slot, item)| (rank(slot), slot, item));
+    let complete = all.len() <= MAX_VEHICLE_LOOKS_PARTS;
+    all.truncate(MAX_VEHICLE_LOOKS_PARTS);
+    (all, complete)
+}
+
+/// Full versioned vehicle appearance: kit, preset, and up to 64 fitted
+/// `(slot_hash, item_hash)` mod items covering paint, liveries, lightbars,
+/// and body mods. Carried as an optional payload on [`NetObject`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VehicleLooks {
+    /// Monotonic revision number (`>= 1`).
+    pub version: u32,
+    /// 64-bit vehicle model hash this look applies to.
+    pub model: u64,
+    pub kit: u32,
+    pub preset: u32,
+    /// Installed `(slot_hash, item_hash)` pairs, canonicalized, up to 64.
+    #[serde(default)]
+    pub parts: Vec<(u32, u32)>,
+    /// `true` when `parts` represents every fitted item (receiver may remove extras).
+    #[serde(default = "default_true")]
+    pub parts_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras_mask: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirt_level: Option<u8>,
+}
+
+impl Default for VehicleLooks {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            model: 0,
+            kit: 0,
+            preset: 0,
+            parts: Vec::new(),
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        }
+    }
+}
+
+impl VehicleLooks {
+    /// Returns a canonically ordered, deduplicated, and capped copy.
+    pub fn canonicalized(&self) -> Self {
+        let (parts, complete) = order_vehicle_looks_parts(self.parts.iter().copied());
+        Self {
+            version: self.version,
+            model: self.model,
+            kit: self.kit,
+            preset: self.preset,
+            parts,
+            parts_complete: self.parts_complete && complete,
+            extras_mask: self.extras_mask,
+            dirt_level: self.dirt_level,
+        }
+    }
+
+    /// Returns `true` when no kit, preset, parts, extras, or dirt are present.
+    pub fn is_empty(&self) -> bool {
+        self.kit == 0
+            && self.preset == 0
+            && self.parts.is_empty()
+            && self.extras_mask.is_none()
+            && self.dirt_level.is_none()
+    }
+
+    /// Validates and canonicalizes a wire snapshot before caching or relaying.
+    pub fn checked(self) -> Option<Self> {
+        if self.version == 0 || self.model == 0 || self.parts.len() > MAX_VEHICLE_LOOKS_PARTS {
+            return None;
+        }
+        let canon = self.canonicalized();
+        (!canon.is_empty()).then_some(canon)
+    }
+
+    /// Extracts `[primary, secondary, tertiary, trim, livery]` item hashes for logging.
+    pub fn paint_and_livery(&self) -> [u32; 5] {
+        const SLOTS: [u32; 5] = [
+            VEHICLE_LOOKS_SLOT_PAINT_PRIMARY,
+            VEHICLE_LOOKS_SLOT_PAINT_SECONDARY,
+            VEHICLE_LOOKS_SLOT_PAINT_TERTIARY,
+            VEHICLE_LOOKS_SLOT_PAINT_TRIM,
+            VEHICLE_LOOKS_SLOT_LIVERY,
+        ];
+        SLOTS.map(|s| {
+            self.parts
+                .iter()
+                .find(|&&(slot, _)| slot == s)
+                .map_or(0, |&(_, item)| item)
+        })
+    }
+
+    /// Derives a legacy 4-slot [`VehiclePaint`] for old peers when the kit and
+    /// all four paint slots are present and valid.
+    pub fn to_legacy_paint(&self) -> Option<VehiclePaint> {
+        if self.kit == 0 || self.kit == u32::MAX {
+            return None;
+        }
+        let [p1, p2, p3, trim, _] = self.paint_and_livery();
+        let slots = [p1, p2, p3, trim];
+        if slots.iter().any(|&v| v == 0 || v == u32::MAX) {
+            return None;
+        }
+        Some(VehiclePaint { kit: self.kit, slots })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LooksCacheResult {
+    Rejected,
+    Unchanged,
+    Updated,
 }
 
 impl NetObject {
@@ -289,6 +461,7 @@ impl NetObject {
     pub(crate) fn assign_owner(&mut self, next: u32) {
         if self.owner != next {
             self.owner = next;
+            self.owner_epoch = self.owner_epoch.wrapping_add(1);
             self.paint_epoch = self.paint_epoch.map(|v| v.wrapping_add(1).max(1));
         }
     }
@@ -304,6 +477,38 @@ impl NetObject {
         }
         self.paint = Some(paint);
         true
+    }
+
+    /// Caches a versioned [`VehicleLooks`] baseline or revision from `owner`.
+    /// Rejects wrong owners, model mismatches on vehicle objects, empty payloads,
+    /// and stale/non-increasing versions for the same model. Also keeps legacy
+    /// 4-slot [`Self::paint`] populated on manual vehicles for old peers.
+    pub(crate) fn cache_looks(&mut self, owner: u32, looks: VehicleLooks) -> LooksCacheResult {
+        if self.owner != owner {
+            return LooksCacheResult::Rejected;
+        }
+        let Some(looks) = looks.checked() else {
+            return LooksCacheResult::Rejected;
+        };
+        if self.kind == ObjectKind::Vehicle && looks.model != self.model {
+            return LooksCacheResult::Rejected;
+        }
+        if let Some(prev) = &self.looks {
+            if prev == &looks {
+                return LooksCacheResult::Unchanged;
+            }
+            if looks.model == prev.model && looks.version <= prev.version {
+                return LooksCacheResult::Rejected;
+            }
+        }
+        if self.kind == ObjectKind::Vehicle
+            && self.tag == 0
+            && let Some(paint) = looks.to_legacy_paint()
+        {
+            self.paint = Some(paint);
+        }
+        self.looks = Some(looks);
+        LooksCacheResult::Updated
     }
 }
 
@@ -385,6 +590,7 @@ pub enum ClientMsg {
     Take { object: u32 },
     EnrollStreet { session:u64, request:u32, model:u64, pos:[f32;3], heading:f32 },
     VehiclePaint { object: u32, epoch: u64, model: u64, paint: VehiclePaint },
+    VehicleLooks { object: u32, looks: VehicleLooks },
     /// Our object goes, for everyone.
     Remove { object: u32 },
     /// Leaving: `code` is the game's exit code when the game itself is ending
@@ -415,6 +621,8 @@ pub enum ServerMsg {
         resources: Vec<ResourceRef>,
         #[serde(default, skip_serializing_if="Option::is_none")]
         street_session:Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vehicle_looks: Option<bool>,
     },
     StreetDenied { request:u32 },
     Refused { reason: String },
@@ -671,6 +879,127 @@ pub fn decode_object_pose(b: &[u8]) -> Option<(u32, u32, &[u8])> {
     Some((u32_at(1)?, u32_at(5)?, &b[9..]))
 }
 
+/// A vehicle's car radio state, as a datagram of its own: tag, target kind
+/// (0: player's car, 1: shared vehicle), target id (0 from a client for its
+/// own player; the server puts the sender in), a count, and the radio fields.
+/// Peers that do not know the tag drop it.
+pub const RADIO: u8 = 7;
+/// Fixed header + payload length of a car radio datagram.
+pub const RADIO_LEN: usize = 27;
+/// Maximum accepted car radio datagram length (allows trailing extensions).
+pub const MAX_RADIO: usize = 64;
+/// Tag of the trailing extension the server puts on a relayed shared vehicle
+/// radio datagram: tag, length 8, the owner it came from and its
+/// [`NetObject::owner_epoch`]. Extensions follow the fixed part as tag,
+/// length, bytes; decoders skip tags they do not know.
+pub const RADIO_EXT_OWNER: u8 = 1;
+/// Upper bound (ms) on a valid track playback timestamp (1 hour).
+pub const MAX_RADIO_TRACK_TIME_MS: u32 = 3_600_000;
+/// [`VehicleRadio::flags`] bit: car radio is powered on.
+pub const RADIO_ENABLED: u8 = 1 << 0;
+/// [`VehicleRadio::flags`] bit: track fields are valid (music track playing).
+pub const RADIO_HAS_TRACK: u8 = 1 << 1;
+
+/// Car radio state for a driven or shared vehicle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehicleRadio {
+    pub flags: u8,
+    pub station_hash: u32,
+    pub track_list_hash: u32,
+    pub track_sound_hash: u32,
+    pub track_time_ms: u32,
+}
+
+impl VehicleRadio {
+    #[inline]
+    pub const fn enabled(self) -> bool {
+        self.flags & RADIO_ENABLED != 0
+    }
+
+    #[inline]
+    pub const fn has_track(self) -> bool {
+        self.flags & RADIO_HAS_TRACK != 0
+    }
+
+    /// Whether a track timestamp is within a sane bound (`<= 1 h`).
+    #[inline]
+    pub const fn track_time_valid(self) -> bool {
+        !self.has_track() || self.track_time_ms <= MAX_RADIO_TRACK_TIME_MS
+    }
+}
+
+pub fn encode_radio(target: EntityRef, seq: u32, radio: VehicleRadio) -> Vec<u8> {
+    let (kind, id) = match target {
+        EntityRef::Player(id) => (0u8, id),
+        EntityRef::Object(id) => (1u8, id),
+    };
+    let mut b = Vec::with_capacity(RADIO_LEN);
+    b.push(RADIO);
+    b.push(kind);
+    b.extend_from_slice(&id.to_le_bytes());
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.push(radio.flags);
+    b.extend_from_slice(&radio.station_hash.to_le_bytes());
+    b.extend_from_slice(&radio.track_list_hash.to_le_bytes());
+    b.extend_from_slice(&radio.track_sound_hash.to_le_bytes());
+    b.extend_from_slice(&radio.track_time_ms.to_le_bytes());
+    b
+}
+
+/// [`encode_radio`] with the owner the server took it from and that owner's
+/// epoch, as a trailing [`RADIO_EXT_OWNER`] extension.
+pub fn encode_radio_owned(target: EntityRef, seq: u32, radio: VehicleRadio, owner: u32, epoch: u32) -> Vec<u8> {
+    let mut b = encode_radio(target, seq, radio);
+    b.push(RADIO_EXT_OWNER);
+    b.push(8);
+    b.extend_from_slice(&owner.to_le_bytes());
+    b.extend_from_slice(&epoch.to_le_bytes());
+    b
+}
+
+/// `(owner, epoch)` stamped on a car radio datagram, if it has a well-formed
+/// stamp.
+pub fn radio_owner(b: &[u8]) -> Option<(u32, u32)> {
+    decode_radio(b)?;
+    let mut ext = &b[RADIO_LEN..];
+    while let [tag, len, rest @ ..] = ext {
+        let body = rest.get(..usize::from(*len))?;
+        if *tag == RADIO_EXT_OWNER {
+            let body: [u8; 8] = body.try_into().ok()?;
+            let u32_at = |i: usize| u32::from_le_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
+            return Some((u32_at(0), u32_at(4)));
+        }
+        ext = &rest[body.len()..];
+    }
+    None
+}
+
+/// `(target, seq, radio)` of a car radio datagram. Ignores trailing bytes up to
+/// [`MAX_RADIO`] for forward compatibility.
+pub fn decode_radio(b: &[u8]) -> Option<(EntityRef, u32, VehicleRadio)> {
+    if *b.first()? != RADIO || b.len() < RADIO_LEN || b.len() > MAX_RADIO {
+        return None;
+    }
+    let u32_at = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    let id = u32_at(2)?;
+    let target = match *b.get(1)? {
+        0 => EntityRef::Player(id),
+        1 => EntityRef::Object(id),
+        _ => return None,
+    };
+    Some((
+        target,
+        u32_at(6)?,
+        VehicleRadio {
+            flags: *b.get(10)?,
+            station_hash: u32_at(11)?,
+            track_list_hash: u32_at(15)?,
+            track_sound_hash: u32_at(19)?,
+            track_time_ms: u32_at(23)?,
+        },
+    ))
+}
+
 /// A 20 ms frame of a player's voice, as a datagram of its own, laid out as a
 /// pose is: tag, who (0 from a client), a count, then the codec's bytes
 /// (`mods/sixm/VOICE.md`). Peers that do not know the tag drop it.
@@ -910,6 +1239,61 @@ mod tests {
         assert!(decode_object_pose(&encode_pose(7, 9, b"pose")).is_none());
         let state = Datagram::Object { id: 7, state: PlayerState::default() };
         assert!(decode_object_pose(&state.encode()).is_none());
+    }
+
+    #[test]
+    fn radio_round_trips_and_old_decoders_drop_it() {
+        let radio = VehicleRadio {
+            flags: RADIO_ENABLED | RADIO_HAS_TRACK,
+            station_hash: 0x1122_3344,
+            track_list_hash: 0x5566_7788,
+            track_sound_hash: 0x99AA_BBCC,
+            track_time_ms: 42_750,
+        };
+        for target in [EntityRef::Player(7), EntityRef::Object(99)] {
+            let mut b = encode_radio(target, 123, radio);
+            assert_eq!(b.len(), RADIO_LEN);
+            assert_eq!(decode_radio(&b), Some((target, 123, radio)));
+            // Legacy datagram decoders drop unknown tag 7 cleanly.
+            assert!(Datagram::decode(&b).is_none());
+            assert!(decode_pose(&b).is_none());
+            assert!(decode_object_pose(&b).is_none());
+            assert!(decode_voice(&b).is_none());
+            // Truncation is rejected; bounded trailing bytes are accepted.
+            assert!(decode_radio(&b[..RADIO_LEN - 1]).is_none());
+            b.extend_from_slice(&[0xDE, 0xAD]);
+            assert_eq!(decode_radio(&b), Some((target, 123, radio)));
+            b.resize(MAX_RADIO + 1, 0);
+            assert!(decode_radio(&b).is_none());
+        }
+        let mut bad_kind = encode_radio(EntityRef::Player(1), 1, radio);
+        bad_kind[1] = 2;
+        assert!(decode_radio(&bad_kind).is_none());
+    }
+
+    #[test]
+    fn radio_owner_stamp_is_a_trailing_extension() {
+        let radio = VehicleRadio { flags: RADIO_ENABLED, station_hash: 0x1122_3344, ..Default::default() };
+        let target = EntityRef::Object(99);
+        let plain = encode_radio(target, 5, radio);
+        assert_eq!(radio_owner(&plain), None);
+        let owned = encode_radio_owned(target, 5, radio, 42, 3);
+        assert!(owned.len() <= MAX_RADIO);
+        // A decoder without the extension reads the same radio.
+        assert_eq!(decode_radio(&owned), Some((target, 5, radio)));
+        assert_eq!(radio_owner(&owned), Some((42, 3)));
+        // Unknown extensions before it are skipped.
+        let mut skipped = plain.clone();
+        skipped.extend_from_slice(&[9, 2, 0xAA, 0xBB, RADIO_EXT_OWNER, 8]);
+        skipped.extend_from_slice(&7u32.to_le_bytes());
+        skipped.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(radio_owner(&skipped), Some((7, u32::MAX)));
+        // A cut or wrongly sized stamp is no stamp; the owner alone is too short.
+        assert_eq!(radio_owner(&owned[..owned.len() - 1]), None);
+        let mut short = plain.clone();
+        short.extend_from_slice(&[RADIO_EXT_OWNER, 4]);
+        short.extend_from_slice(&7u32.to_le_bytes());
+        assert_eq!(radio_owner(&short), None);
     }
 
     #[test]
@@ -1161,7 +1545,7 @@ mod vehicle_paint_tests {
     #[test]
     fn paint_is_intact_on_handoff_and_late_packets_cannot_overwrite_it() {
         let mut o = NetObject { id: 8, owner: 2, kind: ObjectKind::Vehicle, model: 77,
-            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None };
+            pos: [0.0; 3], heading: 0.0, tag: 0, parked_source:None, street:None, paint_epoch: Some(1), paint: None, owner_epoch: 0, looks: None };
         let paint = VehiclePaint { kit: 19, slots: [2, 3, 4, 5] };
         assert!(!o.cache_paint(1, 1, 77, paint));
         assert!(!o.cache_paint(2, 1, 78, paint));
@@ -1170,12 +1554,191 @@ mod vehicle_paint_tests {
         assert!(!o.cache_paint(2, 1, 77, paint));
         o.assign_owner(3);
         o.assign_owner(2);
+        o.assign_owner(2);
         assert_eq!(o.paint, Some(paint));
         assert_eq!(o.paint_epoch, Some(3));
+        assert_eq!(o.owner_epoch, 2);
         let updated = VehiclePaint { kit: 19, slots: [2, 3, 4, 8] };
         assert!(!o.cache_paint(2, 1, 77, updated));
         assert!(!o.cache_paint(2, 3, 77, updated));
         assert_eq!(o.paint, Some(paint));
+    }
+
+    #[test]
+    fn owner_epoch_is_optional_on_the_wire() {
+        let old = r#"{"id":8,"owner":2,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#;
+        let mut o: NetObject = serde_json::from_str(old).unwrap();
+        assert_eq!(o.owner_epoch, 0);
+        o.assign_owner(3);
+        let sent = serde_json::to_value(&o).unwrap();
+        assert_eq!(sent["owner_epoch"], 1);
+        #[derive(Deserialize)]
+        struct LegacyObject { id: u32, owner: u32, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32 }
+        let legacy: LegacyObject = serde_json::from_value(sent).unwrap();
+        assert_eq!((legacy.id, legacy.owner, legacy.kind, legacy.model, legacy.pos, legacy.heading), (8, 3, ObjectKind::Vehicle, 77, [0.0; 3], 0.0));
+    }
+
+    #[test]
+    fn vehicle_looks_is_optional_and_old_and_new_wire_formats_interoperate() {
+        let old_obj = r#"{"id":8,"owner":2,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#;
+        let mut o: NetObject = serde_json::from_str(old_obj).unwrap();
+        assert_eq!(o.looks, None);
+
+        let old_welcome = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true},"objects":[]}"#;
+        let parsed: ServerMsg = serde_json::from_str(old_welcome).unwrap();
+        assert!(matches!(parsed, ServerMsg::Welcome { vehicle_looks: None, .. }));
+
+        let v1 = VehicleLooks {
+            version: 1,
+            model: 77,
+            kit: 0x1111,
+            preset: 0x2222,
+            parts: vec![
+                (0xAAAA, 0x9999),
+                (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x1001),
+                (VEHICLE_LOOKS_SLOT_PAINT_SECONDARY, 0x1002),
+                (VEHICLE_LOOKS_SLOT_PAINT_TERTIARY, 0x1003),
+                (VEHICLE_LOOKS_SLOT_PAINT_TRIM, 0x1004),
+                (VEHICLE_LOOKS_SLOT_LIVERY, 0x1005),
+            ],
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        };
+        assert_eq!(o.cache_looks(2, v1.clone()), LooksCacheResult::Updated);
+        assert_eq!(
+            o.paint,
+            Some(VehiclePaint { kit: 0x1111, slots: [0x1001, 0x1002, 0x1003, 0x1004] })
+        );
+        // Priority paint and livery slots are ordered first in canonical form.
+        let stored = o.looks.as_ref().unwrap();
+        assert_eq!(stored.parts[0], (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0x1001));
+        assert_eq!(stored.parts[4], (VEHICLE_LOOKS_SLOT_LIVERY, 0x1005));
+
+        // Legacy readers without `looks` deserialize new `NetObject` and `Welcome` cleanly.
+        #[derive(Deserialize)]
+        struct LegacyObject { id: u32, owner: u32, paint: Option<VehiclePaint> }
+        let legacy: LegacyObject = serde_json::from_value(serde_json::to_value(&o).unwrap()).unwrap();
+        assert_eq!((legacy.id, legacy.owner), (8, 2));
+        assert_eq!(legacy.paint, o.paint);
+
+        let new_welcome = ServerMsg::Welcome {
+            id: 1,
+            players: Vec::new(),
+            world: World::default(),
+            objects: vec![o.clone()],
+            resources: Vec::new(),
+            street_session: None,
+            vehicle_looks: Some(true),
+        };
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum LegacyServerMsg {
+            Welcome { id: u32, objects: Vec<LegacyObject> },
+        }
+        let legacy_msg: LegacyServerMsg =
+            serde_json::from_value(serde_json::to_value(&new_welcome).unwrap()).unwrap();
+        assert!(matches!(legacy_msg, LegacyServerMsg::Welcome { id: 1, objects } if objects.len() == 1));
+    }
+
+    #[test]
+    fn vehicle_looks_revisions_enforce_monotonicity_cap_and_handoff_retention() {
+        // Cap at 64 parts while preserving priority paint/livery slots and marking incomplete.
+        let mut raw = Vec::new();
+        for i in 1..=70u32 {
+            raw.push((0x5000 + i, 0x8000 + i));
+        }
+        raw.push((VEHICLE_LOOKS_SLOT_LIVERY, 0xBBBB));
+        raw.push((VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xAAAA));
+        raw.push((0x1234, 0)); // dropped
+        raw.push((VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xAAAA)); // deduped
+        let (ordered, complete) = order_vehicle_looks_parts(raw);
+        assert_eq!(ordered.len(), MAX_VEHICLE_LOOKS_PARTS);
+        assert!(!complete);
+        assert_eq!(ordered[0], (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 0xAAAA));
+        assert_eq!(ordered[1], (VEHICLE_LOOKS_SLOT_LIVERY, 0xBBBB));
+
+        // Parked vehicle: accepts looks, never populates legacy manual-only paint.
+        let mut parked = NetObject {
+            id: 12,
+            owner: 2,
+            kind: ObjectKind::Vehicle,
+            model: 77,
+            pos: [0.0; 3],
+            heading: 0.0,
+            tag: PARKED_TAG | 1,
+            parked_source: Some((2, 1)),
+            street: None,
+            paint_epoch: None,
+            paint: None,
+            owner_epoch: 0,
+            looks: None,
+        };
+        let v1 = VehicleLooks {
+            version: 1,
+            model: 77,
+            kit: 0x10,
+            preset: 0x20,
+            parts: vec![
+                (VEHICLE_LOOKS_SLOT_PAINT_PRIMARY, 1),
+                (VEHICLE_LOOKS_SLOT_PAINT_SECONDARY, 2),
+                (VEHICLE_LOOKS_SLOT_PAINT_TERTIARY, 3),
+                (VEHICLE_LOOKS_SLOT_PAINT_TRIM, 4),
+            ],
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        };
+        assert_eq!(parked.cache_looks(1, v1.clone()), LooksCacheResult::Rejected);
+        assert_eq!(parked.cache_looks(2, VehicleLooks { model: 78, ..v1.clone() }), LooksCacheResult::Rejected);
+        assert_eq!(parked.cache_looks(2, VehicleLooks { version: 0, ..v1.clone() }), LooksCacheResult::Rejected);
+        assert_eq!(parked.cache_looks(2, v1.clone()), LooksCacheResult::Updated);
+        assert_eq!(parked.paint, None);
+        assert_eq!(parked.cache_looks(2, v1.clone()), LooksCacheResult::Unchanged);
+        // Same version with different payload is rejected; higher version updates.
+        let mut bad_same_ver = v1.clone();
+        bad_same_ver.preset = 0x21;
+        assert_eq!(parked.cache_looks(2, bad_same_ver), LooksCacheResult::Rejected);
+        let mut v2 = v1.clone();
+        v2.version = 2;
+        v2.preset = 0x21;
+        assert_eq!(parked.cache_looks(2, v2.clone()), LooksCacheResult::Updated);
+
+        // Handoff preserves looks and requires monotonic version from the new owner.
+        parked.assign_owner(3);
+        assert_eq!(parked.looks, Some(v2.canonicalized()));
+        assert_eq!(parked.cache_looks(2, VehicleLooks { version: 3, ..v2.clone() }), LooksCacheResult::Rejected);
+        assert_eq!(parked.cache_looks(3, VehicleLooks { version: 2, preset: 0x22, ..v2.clone() }), LooksCacheResult::Rejected);
+        assert_eq!(parked.cache_looks(3, VehicleLooks { version: 3, preset: 0x22, ..v2 }), LooksCacheResult::Updated);
+
+        // Moving traffic driver Ped carries its vehicle's model in `looks.model`.
+        let mut npc = NetObject {
+            id: 20,
+            owner: 4,
+            kind: ObjectKind::Ped,
+            model: 0x1111,
+            pos: [0.0; 3],
+            heading: 0.0,
+            tag: 9,
+            parked_source: None,
+            street: None,
+            paint_epoch: None,
+            paint: None,
+            owner_epoch: 0,
+            looks: None,
+        };
+        let cop_car_looks = VehicleLooks {
+            version: 1,
+            model: 0x9999,
+            kit: 0x55,
+            preset: 0x66,
+            parts: vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0x77)],
+            parts_complete: true,
+            extras_mask: None,
+            dirt_level: None,
+        };
+        assert_eq!(npc.cache_looks(4, cop_car_looks.clone()), LooksCacheResult::Updated);
+        assert_eq!(npc.looks, Some(cop_car_looks.canonicalized()));
     }
 }
 #[cfg(test)]

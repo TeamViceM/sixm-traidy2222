@@ -259,12 +259,14 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 fn clear_replicas(m: &Mod) {
     puppets::purge_streamed(m);
     objects::clear(m);
+    crate::vehicle_looks::reset_session();
     crate::damage::clear();
     npcs::release_population(m);
     npcs::clear();
     combat::reset();
     combat::disconnected(m);
     crate::ride::reset(m);
+    crate::radio::reset();
 }
 
 /// `f` with the client, if there is one.
@@ -568,7 +570,9 @@ pub fn tick(m: &Mod) {
                 puppets::ped_admission::reset();
                 combat::reset();
                 crate::outfit::reset();
+                crate::vehicle_looks::reset_session();
                 crate::scene::reset();
+                crate::radio::reset();
                 crate::npcs::set_traffic(true);
                 // The server may keep story players and free roam apart.
                 client.emit("sixm:mode", vec![crate::story::active(m).into()]);
@@ -633,6 +637,7 @@ pub fn tick(m: &Mod) {
                 }
                 Event::Joined(p) => {
                     puppets::peer_rejoined(p.id);
+                    crate::vehicle_looks::note_newcomer_joined();
                     console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Dim);
                 }
                 Event::Left(_) => console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Dim),
@@ -810,6 +815,7 @@ pub fn tick(m: &Mod) {
         combat::hits_given(client, &hits);
         crate::timed(m, "net/combat", || combat::tick(m, client, &view));
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
+        crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
         // Bodies: each pose names its rig and goes only on a puppet of the
