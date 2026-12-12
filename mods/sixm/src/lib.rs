@@ -83,6 +83,7 @@ mod stats;
 mod takeoff;
 mod titlecrash;
 mod scene;
+mod sdl_pad;
 mod skin;
 mod story;
 #[path = "../../larp-freemode/src/markers.rs"]
@@ -252,6 +253,9 @@ fn main(m: Mod) {
     m.on_tick(move || {
         let _working = crash_place::Working::now();
         pad_source::begin_frame();
+        if let Some(note) = sdl_pad::take_note() {
+            ticker.log(&note);
+        }
         story::tick(&ticker);
         if modeswitch::tick(&ticker) {
             return;
