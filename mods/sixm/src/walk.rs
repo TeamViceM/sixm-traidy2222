@@ -2039,6 +2039,30 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_or_ragdoll_during_a_walk_order_gives_a_fresh_order_after_landing() {
+        let s = LocoSettings::DEFAULT;
+        let mut budget = PedOrderBudget::default();
+        let input = |frame| LocoInput {
+            frame,
+            pos: [0.0, 3.0, 0.0],
+            vel: [0.0, 1.5, 0.0],
+            here: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let mut w = Walker::default();
+        let first = w.plan(&s, &input(10), &mut budget, PedOrderTier::Friend);
+        assert!(first.go.is_some(), "a walk order is issued");
+        // Without a take-over, the same order is taken as still running.
+        let again = w.plan(&s, &input(40), &mut budget, PedOrderTier::Friend);
+        assert!(again.go.is_none(), "a running order is not re-sent");
+        // A jump or a ragdoll takes the copy over: the take-off code clears
+        // the order (`tasked` on main), which resets the walk on hand-back.
+        w.reset_handback();
+        let landed = w.plan(&s, &input(41), &mut budget, PedOrderTier::Friend);
+        assert!(landed.go.is_some(), "after landing the copy gets a fresh order");
+    }
+
+    #[test]
     fn order_budget_isolates_friends_from_traffic_and_resets_per_frame() {
         let mut budget = PedOrderBudget::new(2, 1);
         // Exhaust traffic first.
