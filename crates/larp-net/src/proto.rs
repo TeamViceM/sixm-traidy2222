@@ -1677,6 +1677,7 @@ mod tests {
             pitch: 0.0,
             roll: 0.0,
             driver_inputs: None,
+            lights: None,
             seat: NO_SEAT,
             aim: [0.0; 3],
             doors: 0,

@@ -1075,7 +1075,7 @@ mod order_tests {
         let mut v = View::default();
         let id = 9;
         let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0 };
         v.objects.insert(id, object);
         let lit = Some(VehicleLights { flags: 1, siren: 2 });
         v.heard_motion(id, PlayerState { seq: 10, lights: lit, ..Default::default() }, true);
@@ -1103,7 +1103,7 @@ mod order_tests {
         let mut v = View::default();
         let id = 9;
         let object = NetObject { id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0 };
         v.objects.insert(id, object);
         let lit = Some(VehicleLights { flags: 1, siren: 2 });
         let off = Some(VehicleLights::default());
