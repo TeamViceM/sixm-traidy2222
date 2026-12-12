@@ -1411,7 +1411,9 @@ fn check_impact(h: &Hub, from: u32, impact: &Impact) -> (u32, Option<String>) {
 async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: usize) -> Result<(), Error> {
     let from = conn.remote_address();
     let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| Error::Io(e.to_string()))?;
-    let Some(ClientMsg::Hello { name, key, version, outfits,street }) = read_msg::<ClientMsg>(&mut recv).await? else {
+    // A game's hello is a few hundred bytes: a longer one is not read, so an
+    // unknown connection cannot make the server hold a megabyte for it.
+    let Some(ClientMsg::Hello { name, key, version, outfits,street }) = crate::proto::read_msg_within::<ClientMsg>(&mut recv, 4096).await? else {
         return Err(Error::Protocol("no hello".into()));
     };
     let key = key.to_ascii_lowercase();
@@ -1553,6 +1555,8 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
     let mut vehicle_paint = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
     let mut vehicle_looks = Allowance::new(Some(Limit { burst: 24.0, every: Duration::from_millis(150) }));
     let mut looks = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
+    // Each resource sent to this connection, by name and the hash of it.
+    let mut answered: std::collections::HashMap<String, String> = Default::default();
     // When their game last moved, and when anything last came: the network side
     // of a client runs on when its game hangs.
     let mut moved: Option<Instant> = None;
@@ -1583,6 +1587,12 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                         }
                     }
                     ClientMsg::Fetch { name } => {
+                        // Each once until its files change: a repeat would only
+                        // queue another copy for a writer that may be stuck on
+                        // this player.
+                        let hash = hub(&shared).resources.get(&name).map(|b| b.hash.clone());
+                        if hash.is_some() && answered.get(&name) == hash.as_ref() { continue; }
+                        if let Some(hash) = hash { answered.insert(name.clone(), hash); }
                         let size = hub(&shared).resources.get(&name).map(Bundle::size);
                         if size.is_some_and(|s| s > crate::proto::MAX_INLINE_BUNDLE) {
                             // A game asks for each once; the rest is not answered.
@@ -1610,7 +1620,10 @@ async fn serve(conn: quinn::Connection, shared: Shared, log: Log, max_players: u
                                 send_to(&shared, id, ServerMsg::Bundle { bundle });
                             }
                             None => {
-                                send_to(&shared, id, ServerMsg::Notice { text: format!("no resource `{name}` here") });
+                                // The name comes back cut: in full, a long one would be queued
+                                // whole for every ask.
+                                let shown: String = name.chars().take(64).collect();
+                                send_to(&shared, id, ServerMsg::Notice { text: format!("no resource `{shown}` here") });
                             }
                         }
                     }
