@@ -102,6 +102,7 @@ mod game_input;
 mod update;
 mod vehtrace;
 mod spawn_trace;
+mod walk;
 mod world;
 mod nameplates;
 mod playerblips;
