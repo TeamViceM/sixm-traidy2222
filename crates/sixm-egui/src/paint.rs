@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows_core::{HRESULT, IUnknown, Interface, PCSTR, s};
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
 use crate::hook;
@@ -72,6 +73,10 @@ struct Texture {
     resource: ID3D12Resource,
     size: [usize; 2],
     place: u32,
+    /// Whether a frame sending its pixels has gone to the queue: until then
+    /// it is still in the copy state it was made in, holds nothing, and is
+    /// not drawn.
+    filled: bool,
 }
 
 struct Gpu {
@@ -181,19 +186,52 @@ type Compile = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> HRESULT;
 
-/// The shader built by the compiler Windows carries, found when first needed
-/// so the mod loads without it.
-unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob, String> {
+/// The shader compiler Windows carries, loaded when a pipeline is made (so
+/// the mod loads without it) and let go of after. The blobs it makes are its
+/// own objects: they are dropped before it.
+struct Compiler {
+    library: HMODULE,
+    compile: Compile,
+}
+
+impl Compiler {
+    unsafe fn load() -> Result<Self, String> {
+        // SAFETY: loading a system library by name; let go of in `drop`.
+        unsafe {
+            let library = LoadLibraryA(c"d3dcompiler_47.dll".as_ptr().cast());
+            if library.is_null() {
+                return Err("no d3dcompiler_47.dll".into());
+            }
+            let Some(found) = GetProcAddress(library, c"D3DCompile".as_ptr().cast()) else {
+                FreeLibrary(library);
+                return Err("no D3DCompile".into());
+            };
+            Ok(Self {
+                library,
+                compile: std::mem::transmute::<unsafe extern "system" fn() -> isize, Compile>(
+                    found,
+                ),
+            })
+        }
+    }
+
+    /// The shader's `entry` built for `target`.
+    unsafe fn compile(&self, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob, String> {
+        // SAFETY: D3DCompile as documented, on a source of our own.
+        unsafe { compile(self.compile, entry, target) }
+    }
+}
+
+impl Drop for Compiler {
+    fn drop(&mut self) {
+        // SAFETY: the reference taken in `load`; no blob of its is left.
+        unsafe { FreeLibrary(self.library) };
+    }
+}
+
+unsafe fn compile(compile: Compile, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob, String> {
     // SAFETY: D3DCompile as documented, on a source of our own.
     unsafe {
-        let library = LoadLibraryA(c"d3dcompiler_47.dll".as_ptr().cast());
-        if library.is_null() {
-            return Err("no d3dcompiler_47.dll".into());
-        }
-        let Some(found) = GetProcAddress(library, c"D3DCompile".as_ptr().cast()) else {
-            return Err("no D3DCompile".into());
-        };
-        let compile: Compile = std::mem::transmute(found);
         let (mut code, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
         let result = compile(
             SHADER.as_ptr().cast(),
@@ -362,9 +400,10 @@ impl Gpu {
                 )
                 .map_err(text)?;
 
+            let compiler = Compiler::load()?;
             let (vertex, pixel) = (
-                compile(s!("vs"), s!("vs_5_0"))?,
-                compile(s!("ps"), s!("ps_5_0"))?,
+                compiler.compile(s!("vs"), s!("vs_5_0"))?,
+                compiler.compile(s!("ps"), s!("ps_5_0"))?,
             );
             let layout = [
                 D3D12_INPUT_ELEMENT_DESC {
@@ -434,6 +473,9 @@ impl Gpu {
             let pipeline: ID3D12PipelineState = device
                 .CreateGraphicsPipelineState(&pipeline_desc)
                 .map_err(text)?;
+            // The compiler's blobs, then the compiler.
+            drop((vertex, pixel));
+            drop(compiler);
 
             let targets: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -503,12 +545,13 @@ impl Gpu {
     }
 
     /// Sends `image` whole to its texture, made anew if its size changed.
+    /// False if it could not be sent now (no view free), to try again later.
     unsafe fn send(
         &mut self,
         slot: usize,
         id: TextureId,
         image: &Image,
-    ) -> windows_core::Result<()> {
+    ) -> windows_core::Result<bool> {
         // SAFETY: resources of our own; the copy lies inside the texture.
         unsafe {
             let [w, h] = image.size;
@@ -517,7 +560,7 @@ impl Gpu {
                 // Always a view of its own: frames in flight may still read
                 // the old one, which is not written over.
                 let Some(place) = self.free.pop() else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if let Some(old) = self.textures.remove(&id) {
                     // Still in use by frames in flight: kept until this slot comes round again.
@@ -542,15 +585,19 @@ impl Gpu {
                     ..Default::default()
                 };
                 let mut made: Option<ID3D12Resource> = None;
-                self.device.CreateCommittedResource(
+                let result = self.device.CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
                     &mut made,
-                )?;
-                let Some(resource) = made else { return Ok(()) };
+                );
+                let Some(resource) = made.filter(|_| result.is_ok()) else {
+                    self.free.push(place);
+                    result?;
+                    return Ok(false);
+                };
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: self.views.GetCPUDescriptorHandleForHeapStart().ptr
                         + place as usize * self.view_size,
@@ -562,11 +609,12 @@ impl Gpu {
                         resource,
                         size: image.size,
                         place,
+                        filled: false,
                     },
                 );
             }
             let Some(texture) = self.textures.get(&id) else {
-                return Ok(());
+                return Ok(false);
             };
             let pitch = (w * 4).next_multiple_of(256);
             let upload = buffer(&self.device, (pitch * h) as u64)?;
@@ -580,7 +628,7 @@ impl Gpu {
                 );
             }
             upload.Unmap(0, None);
-            if !fresh {
+            if texture.filled {
                 self.list.ResourceBarrier(&[barrier(
                     &texture.resource,
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -617,7 +665,7 @@ impl Gpu {
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             )]);
             self.slots[slot].sent.push(upload);
-            Ok(())
+            Ok(true)
         }
     }
 }
@@ -736,14 +784,23 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
         // frame's reset finds it closed.
         let mut open = Recording(Some(g.list.clone()));
 
-        for id in changed.drain() {
+        // Taken off `changed` only once this frame has gone to the queue: a
+        // frame that fails sends them again, and one not sent for want of a
+        // free view is tried again next frame.
+        let mut sent = Vec::new();
+        for &id in changed.iter() {
             match images.get(&id) {
-                Some(image) => g.send(index, id, image).map_err(text)?,
+                Some(image) => {
+                    if g.send(index, id, image).map_err(text)? {
+                        sent.push(id);
+                    }
+                }
                 None => {
                     if let Some(old) = g.textures.remove(&id) {
                         g.slots[index].sent.push(old.resource);
                         g.slots[index].freed.push(old.place);
                     }
+                    sent.push(id);
                 }
             }
         }
@@ -823,7 +880,11 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
         }));
         let start = g.views.GetGPUDescriptorHandleForHeapStart().ptr;
         for (clip, id, first, count, base) in draws {
-            let Some(texture) = g.textures.get(&id) else {
+            let Some(texture) = g
+                .textures
+                .get(&id)
+                .filter(|t| t.filled || sent.contains(&id))
+            else {
                 continue;
             };
             let rect = RECT {
@@ -851,8 +912,26 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
         )]);
         open.0 = None;
         g.list.Close().map_err(text)?;
-        queue.ExecuteCommandLists(&[Some(g.list.cast::<ID3D12CommandList>().map_err(text)?)]);
-        queue.Signal(&g.fence, g.next).map_err(text)?;
+        let list = g.list.cast::<ID3D12CommandList>().map_err(text)?;
+        queue.ExecuteCommandLists(&[Some(list)]);
+        for id in sent {
+            changed.remove(&id);
+            if let Some(t) = g.textures.get_mut(&id) {
+                t.filled = true;
+            }
+        }
+        if let Err(e) = queue.Signal(&g.fence, g.next) {
+            // The commands are on the queue with no value to wait for: when
+            // they are done cannot be known, so nothing they use (this slot's
+            // allocator and buffers, the textures, the views) may be reset or
+            // freed. The objects are let go of without being released and
+            // made anew next frame, every texture sent again.
+            if let Some(lost) = gpu.take() {
+                std::mem::forget(lost);
+            }
+            *changed = images.keys().copied().collect();
+            return Err(format!("frame not signalled: {e}"));
+        }
         g.signalled = g.next;
         g.slots[index].done = g.next;
         crate::DRAWN.fetch_add(1, Ordering::Relaxed);
