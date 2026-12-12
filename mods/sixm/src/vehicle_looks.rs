@@ -693,6 +693,9 @@ pub struct LocalVehicleLooksTracker {
     handover: Handover,
     reconcile: RemoteVehicleLooksState,
     unconfirmed: Option<Unconfirmed>,
+    /// Work the car's remote fit still owed when it became ours (items sent and
+    /// unconfirmed, a siren to turn back on), for the handover to finish.
+    carried: Option<(Vec<u32>, bool)>,
 }
 
 impl Default for LocalVehicleLooksTracker {
@@ -718,6 +721,7 @@ impl LocalVehicleLooksTracker {
             handover: Handover::Clear,
             reconcile: RemoteVehicleLooksState::default(),
             unconfirmed: None,
+            carried: None,
         }
     }
 
@@ -754,6 +758,9 @@ impl LocalVehicleLooksTracker {
             self.handover = Handover::Reconciling;
             self.reconcile = RemoteVehicleLooksState::default();
             self.reconcile.accept(0, base);
+            if let Some(owed) = self.carried.take() {
+                self.reconcile.inherit(owed);
+            }
             self.active_object_id = Some(object_id);
             self.active_model = base.model;
             self.last_sent_canon = None;
@@ -761,6 +768,18 @@ impl LocalVehicleLooksTracker {
             self.pending_change = None;
             self.newcomer_resend_at = None;
             self.unconfirmed = None;
+        }
+    }
+
+    /// The car just became ours while its remote fit still owed work on the
+    /// same copy: the handover's reconcile takes it over, so a siren muted by a
+    /// lightbar the remote fit sent is still turned back on.
+    pub fn carry_owed(&mut self, owed: Option<(Vec<u32>, bool)>) {
+        let Some(owed) = owed else { return };
+        if self.handover == Handover::Reconciling {
+            self.reconcile.inherit(owed);
+        } else {
+            self.carried = Some(owed);
         }
     }
 
@@ -831,6 +850,7 @@ impl LocalVehicleLooksTracker {
         self.handover = Handover::Clear;
         self.reconcile = RemoteVehicleLooksState::default();
         self.unconfirmed = None;
+        self.carried = None;
     }
 
     /// Latest transmitted looks snapshot for the currently tracked vehicle, if any.
@@ -1031,6 +1051,22 @@ impl RemoteVehicleLooksState {
     #[inline]
     pub const fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Hands over the work still owed on this copy (when the car changes role).
+    pub fn take_owed(&mut self) -> Option<(Vec<u32>, bool)> {
+        self.owes_work()
+            .then(|| (std::mem::take(&mut self.awaiting), std::mem::replace(&mut self.siren_on, false)))
+    }
+
+    /// Takes over work another state owed on the same copy.
+    fn inherit(&mut self, (awaiting, siren_on): (Vec<u32>, bool)) {
+        for item in awaiting {
+            if !self.awaiting.contains(&item) {
+                self.awaiting.push(item);
+            }
+        }
+        self.siren_on |= siren_on;
     }
 
     /// Items sent and not yet confirmed, or a siren still to turn back on.
@@ -2484,6 +2520,56 @@ mod tests {
         // The handover ends only now, adopting the copy as it reads.
         assert!(!t.reconciling() && !t.held());
         assert!(t.poll_due(Some(npc), at + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_siren_owed_by_the_remote_fit_is_restored_after_the_car_becomes_ours() {
+        let t0 = Instant::now();
+        let npc = 41;
+        let model = 0xC09;
+        let stored = VehicleLooks {
+            version: 5,
+            model,
+            ..make_looks(0x77, 0, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB0), (LIGHTBAR_SLOT, 0xC1)])
+        };
+        // Someone else owns the car: our copy's remote fit sends the lightbar
+        // with the siren on; it has not landed yet.
+        let mut copy = police_copy(model);
+        let mut receiver = RemoteVehicleLooksState::default();
+        receiver.sync_entity(Guid { low: 1, high: 700 });
+        assert!(receiver.accept(2, &stored));
+        let _ = fit_frame(&mut receiver, &mut copy, t0);
+        assert_eq!(copy.queued, vec![0xC1]);
+        assert!(receiver.siren_on && receiver.awaiting == vec![0xC1]);
+
+        // The car becomes ours: the owed work moves to the local tracker.
+        let mut sender = LocalVehicleLooksTracker::default();
+        sender.carry_owed(receiver.take_owed());
+        assert!(!receiver.owes_work());
+        sender.follow_model(model);
+        sender.sync_baseline(npc, model, Some(&stored));
+        assert!(sender.reconciling());
+
+        // The lightbar lands just after the switch and mutes the siren. The
+        // parts now match the stored looks, but the siren is still owed.
+        copy.land(&[0xC1]);
+        assert!(!copy.siren);
+        let at = t0 + VEHICLE_LOOKS_RETRY_INTERVAL;
+        let reading = copy.read();
+        let held = reconcile_step(
+            &mut sender,
+            npc,
+            at,
+            || reading.clone(),
+            |want, awaiting, siren_on| {
+                let have = copy.read().expect("readable");
+                fit_copy(&mut copy, want, have, awaiting, siren_on, catalog, paint)
+            },
+            |_| {},
+        );
+        assert_eq!(held, None);
+        assert!(copy.siren && copy.reasserts == 1, "the owed siren was lost at the role change");
+        assert!(!sender.reconciling() && !sender.held());
     }
 
     #[test]

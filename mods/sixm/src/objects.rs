@@ -460,6 +460,9 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             let active_driver = player.is_some_and(|p| {
                 world::vehicle_of(m, p) == Some(veh) && world::seat_of(m, p, veh) == Some(-1)
             });
+            // Work our copy's remote fit still owed (a siren muted by a lightbar
+            // it sent) goes with the car into the handover.
+            l.looks_sender.carry_owed(l.looks_receiver.take_owed());
             if view.vehicle_looks {
                 crate::vehicle_looks::drive_local(
                     m,
