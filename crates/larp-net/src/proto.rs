@@ -1671,6 +1671,7 @@ mod vehicle_paint_tests {
             street: None,
             paint_epoch: None,
             paint: None,
+            owner_epoch: 0,
             looks: None,
         };
         let v1 = VehicleLooks {
@@ -1723,6 +1724,7 @@ mod vehicle_paint_tests {
             street: None,
             paint_epoch: None,
             paint: None,
+            owner_epoch: 0,
             looks: None,
         };
         let cop_car_looks = VehicleLooks {
