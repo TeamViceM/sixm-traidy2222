@@ -18,7 +18,7 @@
 //! [`Limit`]), command lines and notices.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1971,8 +1971,8 @@ const JOIN_IN: Duration = Duration::from_secs(60);
 /// makes way, and nobody can keep the door shut.
 const JOINING_MOST: usize = 256;
 /// The most joining at once from one address (an IPv6 network is one): one more, and the one from
-/// there that has been at it longest goes. This machine's own connections are not counted: a
-/// server's bots all join at once.
+/// there that has been at it longest goes. This machine's own and private addresses are not
+/// counted ([`counted`]).
 const JOINING_PER_ADDRESS: usize = 16;
 /// The longest proof read: two signatures and a Fluxer pass.
 const MAX_PROOF: usize = 64 * 1024;
@@ -1981,7 +1981,7 @@ const MAX_PROOF: usize = 64 * 1024;
 const PING_LIMIT: Limit = Limit { burst: 600.0, every: Duration::from_millis(5) };
 
 /// Who has connected and not joined yet, the longest waiting first: each with the address it is
-/// counted under, if it is (none: this machine's own).
+/// counted under, if it is (none: this machine's own, or a private address).
 type Places = VecDeque<(Option<IpAddr>, Arc<tokio::sync::Notify>)>;
 
 #[derive(Clone, Default)]
@@ -1994,8 +1994,7 @@ impl Door {
 
     fn wait(&self, from: SocketAddr) -> Waiting {
         let go = Arc::new(tokio::sync::Notify::new());
-        // This machine's own connections (a server's bots) all join at once: not counted.
-        let from = (!from.ip().is_loopback()).then(|| crate::meet::one_address(from.ip()));
+        let from = counted(from.ip()).then(|| crate::meet::one_address(from.ip()));
         let mut line = self.line();
         let from_there = line.iter().filter(|(at, _)| from.is_some() && *at == from).count();
         // One more from there: the one that has been at it longest makes way.
@@ -2013,6 +2012,18 @@ impl Door {
         }
         drop(line);
         Waiting { door: self.clone(), go, till: tokio::time::Instant::now() + JOIN_IN }
+    }
+}
+
+/// Whether a connection from `ip` takes a place it can be counted under at the door. Not counted:
+/// this machine's own (`127.0.0.1`, `::1`: a server's bots all join at once) and private addresses
+/// (in some Docker networks every player arrives from one gateway address, and after a restart more
+/// come back at once than the limit). The rest of the loopback range is counted: a tunnel may bring
+/// every player in from an address of their own there, and one address must not hold the door.
+fn counted(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4 != Ipv4Addr::LOCALHOST && !v4.is_private(),
+        IpAddr::V6(v6) => v6 != Ipv6Addr::LOCALHOST && (v6.segments()[0] & 0xfe00) != 0xfc00,
     }
 }
 
@@ -2041,7 +2052,8 @@ impl Drop for Waiting {
 }
 
 /// One address has so many places at once: one more, and the one from there that has waited
-/// longest makes way. One IPv6 network is one address. This machine's own are not counted.
+/// longest makes way. One IPv6 network is one address. This machine's own and private addresses
+/// are not counted; the rest of the loopback range is.
 #[test]
 fn the_door_holds_so_many_from_one_address() {
     let there = |s: &str| s.parse::<SocketAddr>().unwrap();
@@ -2065,9 +2077,26 @@ fn the_door_holds_so_many_from_one_address() {
     let latest_net = door.wait(there("[2001:db8:1:2:ffff::]:5"));
     assert!(!in_line(&first_net) && in_line(&latest_net), "one network is one address");
     assert!(in_line(&door.wait(there("[2001:db8:1:3::1]:5"))), "another network");
-    // This machine's own (a server's bots) all join at once: not counted.
-    let bots: Vec<Waiting> = (0..JOINING_PER_ADDRESS * 2).map(|_| door.wait(there("127.0.0.1:5"))).collect();
-    assert!(bots.iter().all(in_line), "{} of its own", bots.len());
+    // The rest of the loopback range is counted: a tunnel may bring every player in from an address of their own there.
+    let tunnel: Vec<Waiting> = (0..JOINING_PER_ADDRESS).map(|i| door.wait(there(&format!("127.0.0.2:{}", 2000 + i)))).collect();
+    let _one_more = door.wait(there("127.0.0.2:9"));
+    assert!(!in_line(&tunnel[0]), "the oldest from one loopback address makes way");
+    // This machine's own (a server's bots) and private addresses are not counted: after a restart, more come back at once than the limit.
+    for at in ["127.0.0.1:5", "[::1]:5", "10.1.2.3:5", "172.16.0.1:5", "172.31.9.9:5", "192.168.1.4:5", "[fd00::1]:5"] {
+        let back: Vec<Waiting> = (0..JOINING_PER_ADDRESS + 1).map(|_| door.wait(there(at))).collect();
+        assert!(back.iter().all(in_line), "{at} is not counted");
+    }
+}
+
+/// What the door counts, address by address.
+#[test]
+fn the_door_leaves_out_only_this_machines_own_and_private_addresses() {
+    for free in ["127.0.0.1", "::1", "10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.254", "192.168.0.1", "192.168.255.254", "fd00::1", "fd12:3456:789a::1", "::ffff:127.0.0.1", "::ffff:10.1.2.3"] {
+        assert!(!counted(free.parse().unwrap()), "{free} is not counted");
+    }
+    for yes in ["127.0.0.2", "127.255.255.255", "::2", "fe80::1", "172.15.255.255", "172.32.0.1", "192.169.0.1", "169.254.1.1", "100.64.0.1", "8.8.8.8", "::ffff:127.0.0.2", "2001:db8::1"] {
+        assert!(counted(yes.parse().unwrap()), "{yes} is counted");
+    }
 }
 
 async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: Log, max_players: usize, builds: BuildPolicy, roles: Roles) -> Result<(), Error> {
