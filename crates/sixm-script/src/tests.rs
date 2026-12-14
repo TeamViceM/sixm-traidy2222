@@ -163,6 +163,28 @@ fn hosts_add_functions() {
     assert_eq!(vm.eval("return type(net.on)").unwrap(), json!("function"));
 }
 
+/// What crosses into the host as JSON is walked first: the conversion itself recurses with no limit.
+#[test]
+fn a_value_too_deep_or_too_shared_is_not_turned_into_json() {
+    let (vm, _) = vm();
+    let nest = |levels: usize| format!("local t = 1 for i = 1, {levels} do t = {{t}} end return t");
+    let written = |levels: usize| format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
+    // As deep as a page's messages may be.
+    assert_eq!(vm.eval(&format!("return json.encode({})", nest(32))).unwrap(), json!(written(32)));
+    // Deeper, or a table that holds itself: said, where before the process ended.
+    let e = vm.eval(&format!("return json.encode({})", nest(64))).unwrap_err();
+    assert!(e.contains("nested too deeply"), "{e}");
+    vm.load("t", "ring = {} ring.self = ring").unwrap();
+    assert!(vm.eval("return json.encode(ring)").unwrap_err().contains("nested too deeply"));
+    assert!(vm.eval("return ring").unwrap_err().contains("nested too deeply"));
+    // One table shared so often that writing it out in full has no end.
+    vm.load("t", "shared = {1} for i = 1, 40 do shared = {shared, shared} end").unwrap();
+    let e = vm.eval("return json.encode(shared)").unwrap_err();
+    assert!(e.contains("too much"), "{e}");
+    // Shared a few times is fine, as ever.
+    assert_eq!(vm.eval("local p = {x = 1} return json.encode({p, p, p})").unwrap(), json!(r#"[{"x":1},{"x":1},{"x":1}]"#));
+}
+
 #[test]
 fn resources_do_not_share_globals() {
     let (a, _) = vm();
