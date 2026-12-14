@@ -613,7 +613,7 @@ const MOST_DEPTH: usize = 32;
 const MOST_TO_JSON: usize = 1 << 20;
 
 /// Whether `v` can be turned into JSON: not nested past [`MOST_DEPTH`], and not one whose tables are shared
-/// so often that writing each out in full has no end (`local t = {1} for i = 1, 40 do t = {t, t} end`).
+/// so often that writing each out in full has no end (`local t = {1} for i = 1, 20 do t = {t, t} end`).
 /// Walked here first, within those two; what follows converts it as ever. The walk is not stopped by the
 /// time limit (it is not script): at the second limit it takes about a tenth of a second.
 fn within_json(v: &Value) -> mlua::Result<()> {
