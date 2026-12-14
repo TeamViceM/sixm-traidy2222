@@ -167,16 +167,19 @@ fn hosts_add_functions() {
 #[test]
 fn a_value_too_deep_or_too_shared_is_not_turned_into_json() {
     let (vm, _) = vm();
-    let nest = |levels: usize| format!("local t = 1 for i = 1, {levels} do t = {{t}} end return t");
+    let nest = |levels: usize| format!("deep = 1 for i = 1, {levels} do deep = {{deep}} end");
     let written = |levels: usize| format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
     // As deep as a page's messages may be.
-    assert_eq!(vm.eval(&format!("return json.encode({})", nest(32))).unwrap(), json!(written(32)));
+    vm.load("t", &nest(32)).unwrap();
+    let expected = written(32);
+    assert_eq!(vm.eval("return json.encode(deep)").unwrap(), json!(expected));
     // Deeper, or a table that holds itself: said, where before the process ended.
-    let e = vm.eval(&format!("return json.encode({})", nest(64))).unwrap_err();
+    vm.load("t", &nest(64)).unwrap();
+    let e = vm.eval("return json.encode(deep)").unwrap_err();
     assert!(e.contains("nested too deeply"), "{e}");
+    assert!(vm.eval("return deep").unwrap_err().contains("nested too deeply"));
     vm.load("t", "ring = {} ring.self = ring").unwrap();
     assert!(vm.eval("return json.encode(ring)").unwrap_err().contains("nested too deeply"));
-    assert!(vm.eval("return ring").unwrap_err().contains("nested too deeply"));
     // One table shared so often that writing it out in full has no end.
     vm.load("t", "shared = {1} for i = 1, 40 do shared = {shared, shared} end").unwrap();
     let e = vm.eval("return json.encode(shared)").unwrap_err();
