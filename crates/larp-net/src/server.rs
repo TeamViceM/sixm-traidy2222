@@ -18,7 +18,7 @@
 //! [`Limit`]), command lines and notices.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1370,7 +1370,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
             let introduce = options.introduce.clone();
             let roles = admins.clone();
             let serving = serving.clone();
-            let waiting = door.wait();
+            let waiting = door.wait(incoming.remote_address());
             tokio::spawn(async move {
                 let _serving = serving;
                 let from = incoming.remote_address();
@@ -1970,27 +1970,44 @@ const JOIN_IN: Duration = Duration::from_secs(60);
 /// longest goes: a game is in after a second or two, so whoever says nothing
 /// makes way, and nobody can keep the door shut.
 const JOINING_MOST: usize = 256;
+/// The most joining at once from one address (an IPv6 network is one): one more, and the one from
+/// there that has been at it longest goes. This machine's own connections are not counted: a
+/// server's bots all join at once.
+const JOINING_PER_ADDRESS: usize = 16;
 /// The longest proof read: two signatures and a Fluxer pass.
 const MAX_PROOF: usize = 64 * 1024;
 /// Pings and answers passed on for one player. A game pings every player every
 /// few seconds: enough for some hundreds of them.
 const PING_LIMIT: Limit = Limit { burst: 600.0, every: Duration::from_millis(5) };
 
-/// Who has connected and not joined yet, the longest waiting first.
+/// Who has connected and not joined yet, the longest waiting first: each with the address it is
+/// counted under, if it is (none: this machine's own).
+type Places = VecDeque<(Option<IpAddr>, Arc<tokio::sync::Notify>)>;
+
 #[derive(Clone, Default)]
-struct Door(Arc<Mutex<VecDeque<Arc<tokio::sync::Notify>>>>);
+struct Door(Arc<Mutex<Places>>);
 
 impl Door {
-    fn line(&self) -> std::sync::MutexGuard<'_, VecDeque<Arc<tokio::sync::Notify>>> {
+    fn line(&self) -> std::sync::MutexGuard<'_, Places> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn wait(&self) -> Waiting {
+    fn wait(&self, from: SocketAddr) -> Waiting {
         let go = Arc::new(tokio::sync::Notify::new());
+        // This machine's own connections (a server's bots) all join at once: not counted.
+        let from = (!from.ip().is_loopback()).then(|| crate::meet::one_address(from.ip()));
         let mut line = self.line();
-        line.push_back(go.clone());
+        let from_there = line.iter().filter(|(at, _)| from.is_some() && *at == from).count();
+        // One more from there: the one that has been at it longest makes way.
+        if from_there >= JOINING_PER_ADDRESS
+            && let Some(oldest) = line.iter().position(|(at, _)| *at == from)
+            && let Some((_, first)) = line.remove(oldest)
+        {
+            first.notify_one();
+        }
+        line.push_back((from, go.clone()));
         while line.len() > JOINING_MOST {
-            if let Some(first) = line.pop_front() {
+            if let Some((_, first)) = line.pop_front() {
                 first.notify_one();
             }
         }
@@ -2019,8 +2036,38 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.door.line().retain(|w| !Arc::ptr_eq(w, &self.go));
+        self.door.line().retain(|(_, w)| !Arc::ptr_eq(w, &self.go));
     }
+}
+
+/// One address has so many places at once: one more, and the one from there that has waited
+/// longest makes way. One IPv6 network is one address. This machine's own are not counted.
+#[test]
+fn the_door_holds_so_many_from_one_address() {
+    let there = |s: &str| s.parse::<SocketAddr>().unwrap();
+    let door = Door::default();
+    let in_line = |w: &Waiting| door.line().iter().any(|(_, go)| Arc::ptr_eq(go, &w.go));
+    let from = |i: usize| door.wait(there(&format!("192.0.2.1:{}", 1000 + i)));
+    let first = from(0);
+    let held: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(from).collect();
+    let other = door.wait(there("192.0.2.2:9"));
+    // One more from there: the oldest makes way, and nobody else does.
+    let latest = door.wait(there("192.0.2.1:9"));
+    assert!(!in_line(&first) && in_line(&latest), "the oldest from there");
+    assert!(held.iter().all(in_line) && in_line(&other), "the rest keep their places");
+    // An IPv4 address written as IPv6 is that address.
+    let mapped = door.wait(there("[::ffff:192.0.2.1]:9"));
+    assert!(!in_line(&held[0]) && in_line(&mapped), "the next oldest from there");
+    // One IPv6 network is one address; another is not.
+    let network = |i: usize| door.wait(there(&format!("[2001:db8:1:2::{:x}]:5", i + 1)));
+    let first_net = network(0);
+    let _rest: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(network).collect();
+    let latest_net = door.wait(there("[2001:db8:1:2:ffff::]:5"));
+    assert!(!in_line(&first_net) && in_line(&latest_net), "one network is one address");
+    assert!(in_line(&door.wait(there("[2001:db8:1:3::1]:5"))), "another network");
+    // This machine's own (a server's bots) all join at once: not counted.
+    let bots: Vec<Waiting> = (0..JOINING_PER_ADDRESS * 2).map(|_| door.wait(there("127.0.0.1:5"))).collect();
+    assert!(bots.iter().all(in_line), "{} of its own", bots.len());
 }
 
 async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: Log, max_players: usize, builds: BuildPolicy, roles: Roles) -> Result<(), Error> {
