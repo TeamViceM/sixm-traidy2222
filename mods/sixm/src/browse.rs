@@ -37,12 +37,21 @@ fn browse() -> std::sync::MutexGuard<'static, Browse> {
 /// A list read this recently is shown as it is (and read again).
 const FRESH: Duration = Duration::from_secs(20);
 
+/// Whether a kept list that is no longer read was already said so: said once.
+static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn site(m: &Mod) -> String {
-    std::fs::read_to_string(m.data_dir().join("site.txt"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && site_allowed(s))
-        .unwrap_or_else(|| list::DEFAULT_LIST.to_owned())
+    let Some(kept) = std::fs::read_to_string(m.data_dir().join("site.txt")).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+        return list::DEFAULT_LIST.to_owned();
+    };
+    if site_allowed(&kept) {
+        return kept;
+    }
+    // Said once, so that it can be found: the list was over http:// from somewhere else.
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        m.log(&format!("list: not read from {kept}: over http:// a list is read from this machine or its own network only; the usual list is read instead (`site <https://...>` sets another)"));
+    }
+    list::DEFAULT_LIST.to_owned()
 }
 
 /// Whether the list may be read from `url`: over `https://` from anywhere; over `http://`, only from this
@@ -53,6 +62,11 @@ fn site_allowed(url: &str) -> bool {
         Some(("https", _)) => true,
         Some(("http", rest)) => {
             let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            // What stands before an `@` is a user name, and the host is what comes after it: a list
+            // is not asked for one, so such an address is not taken.
+            if authority.contains('@') {
+                return false;
+            }
             // An IPv6 address stands in brackets, a port after them.
             let host = match authority.rsplit_once(']') {
                 Some((address, _)) => address.trim_start_matches('['),
@@ -252,7 +266,7 @@ mod tests {
         for good in ["https://sixm.example.com", "https://sixm.example.com/api", "http://127.0.0.1:3000", "http://localhost:3000/api", "http://[::1]:3000/", "http://192.168.1.4:3000", "http://10.0.0.5:3000", "https://"] {
             assert!(site_allowed(good), "{good}");
         }
-        for bad in ["http://sixm.example.com", "http://8.8.8.8:3000", "http://172.32.0.1:3000", "http://[2001:db8::1]:3000", "http://localhost.sixm.example.com", "ftp://sixm.example.com", "sixm.example.com", ""] {
+        for bad in ["http://sixm.example.com", "http://8.8.8.8:3000", "http://172.32.0.1:3000", "http://[2001:db8::1]:3000", "http://localhost.sixm.example.com", "http://127.0.0.1:80@sixm.example.com", "ftp://sixm.example.com", "sixm.example.com", ""] {
             assert!(!site_allowed(bad), "{bad}");
         }
     }
