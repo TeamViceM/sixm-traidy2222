@@ -410,9 +410,16 @@ fn with_setting(text: &str, key: &str, value: &str) -> String {
     lines.join("\n") + "\n"
 }
 
+/// How long a rename waits for another process that holds the old file open for a moment.
+const RENAME_TRIES: usize = 10;
+const RENAME_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Writes `text` to `path` whole or not at all: beside it first, then renamed
 /// over it, as the bans are kept. A crash, a power cut or a full disk halfway
-/// leaves the old file as it was.
+/// leaves the old file as it was. On Windows the rename is refused while
+/// another process holds the old file open, which a virus scanner does for a
+/// moment after the file was written; that one refusal is waited out, and
+/// anything else is said at once.
 fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut beside = path.as_os_str().to_os_string();
@@ -442,7 +449,21 @@ fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(beside);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(beside, path) {
+    let mut settled = std::fs::rename(beside, path);
+    if cfg!(windows) {
+        for _ in 0..RENAME_TRIES {
+            // Access denied (5) and a sharing violation (32): someone has the old file for a moment.
+            if !settled
+                .as_ref()
+                .is_err_and(|e| matches!(e.raw_os_error(), Some(5) | Some(32)))
+            {
+                break;
+            }
+            std::thread::sleep(RENAME_WAIT);
+            settled = std::fs::rename(beside, path);
+        }
+    }
+    if let Err(e) = settled {
         let _ = std::fs::remove_file(beside);
         return Err(e);
     }
@@ -742,6 +763,31 @@ mod tests {
             3,
             "the settings, the blocked folder and the admins file"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_process_holds_is_written_once_it_lets_go() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("sixm-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("server.toml");
+        std::fs::write(&f, "before").unwrap();
+        // Another process holding the old file without sharing, as a virus scanner does for a moment.
+        let held = f.clone();
+        let other = std::thread::spawn(move || {
+            let _open = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&held)
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        write_whole(&f, "after").unwrap();
+        other.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "after");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
