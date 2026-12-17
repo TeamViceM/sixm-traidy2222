@@ -2517,7 +2517,7 @@ fn pace_of(history: &VecDeque<(PlayerState, Instant)>) -> f32 {
         .zip(history.iter().skip(1))
         .filter(|((a, _), (b, _))| same_motion(a, b))
         .map(|((a, _), (b, _))| {
-            let dt = f32::from(b.time.saturating_sub(a.time)) / 1000.0;
+            let dt = b.time.saturating_sub(a.time) as f32 / 1000.0;
             let v = ((a.velocity[0] + b.velocity[0]) / 2.0)
                 .hypot((a.velocity[1] + b.velocity[1]) / 2.0);
             (v3(a.pos).distance(v3(b.pos)) / (v * dt), v, dt)
