@@ -1711,6 +1711,7 @@ pub(crate) fn steer_copy(m: &Mod, veh: Guid, id:u32, history: &VecDeque<(PlayerS
     let mut s = sample_at(&history, now, compensation, trim)?;
     measure_local_pace(m, now);
     real_time(&mut s, &history, local_pace());
+    note_pace(if ambient { "ambient_shared" } else { "shared" }, id, &history, local_pace(), s.speed);
     // What moment of the owner's run that was, as `sample_at` worked it out.
     let cursor = compensation.as_secs_f64() - DELAY.as_secs_f64() - (offset_of(&history, now) + trim);
     let me = game::player_ped(m);
@@ -2545,7 +2546,7 @@ const PACE_MOST: f32 = 3.0;
 /// forward. Driven at the owner's pace over ours, a copy keeps the place it
 /// is shown at, whatever either game's frame rate.
 fn real_time(s: &mut PlayerState, history: &VecDeque<(PlayerState, Instant)>, local: f32) {
-    if s.vehicle == 0 || !(PACE_LEAST..=1.25).contains(&local) {
+    if !real_time_on() || s.vehicle == 0 || !(PACE_LEAST..=1.25).contains(&local) {
         return;
     }
     let k = (pace_of(history) / local).clamp(PACE_LEAST, PACE_MOST);
@@ -2553,6 +2554,32 @@ fn real_time(s: &mut PlayerState, history: &VecDeque<(PlayerState, Instant)>, lo
         *axis *= k;
     }
     s.speed *= k;
+}
+
+/// On unless `SIXM_REAL_TIME=0`.
+fn real_time_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SIXM_REAL_TIME").as_deref() != Ok("0"));
+    *ON
+}
+
+/// Says in the flight recorder which pace a copy was driven at, when it is not
+/// the velocity as it came: `ev=pace src=… id=… owner=… local=… k=… speed=…`
+/// (one line a second at most, as every event).
+fn note_pace(
+    source: &str,
+    id: u32,
+    history: &VecDeque<(PlayerState, Instant)>,
+    local: f32,
+    speed: f32,
+) {
+    let owner = pace_of(history);
+    let k = (owner / local).clamp(PACE_LEAST, PACE_MOST);
+    if (k - 1.0).abs() > 0.05 {
+        crate::stats::event(format!(
+            "ev=pace src={source} id={id} owner={owner:.2} local={local:.2} k={k:.2} speed={speed:.0}"
+        ));
+    }
 }
 
 /// Our own game's pace, as [`local_pace`] gives it: measured a few times a
@@ -2824,7 +2851,7 @@ fn carry(s: &mut PlayerState, history: &VecDeque<(PlayerState, Instant)>, past: 
     let (speed, start) = (level(n), along(n));
     // Per second of the sender's clock: a game below real time goes less far
     // than its velocity says, and the road is walked in that clock.
-    let pace = pace_of(history);
+    let pace = if real_time_on() { pace_of(history) } else { 1.0 };
     let mut turn = 0.0;
     let older = history.iter().rev().take_while(|(o, _)| same_motion(o, n))
         .find(|(o, _)| f64::from(n.time.saturating_sub(o.time)) / 1000.0 >= TREND);
@@ -3081,6 +3108,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             .map_or(desired, |p| steady_lead(&mut p.motion_lead, desired, now));
         let Some(mut s) = sample_body(view, false, *id, history, now, compensation, trim) else { continue };
         real_time(&mut s, history, local_pace());
+        if s.vehicle != 0 { note_pace("player", *id, history, local_pace(), s.speed); }
         if driving {
             // The same measurement as a shared car's (vehtrace), for the car
             // a player's puppet drives here.
