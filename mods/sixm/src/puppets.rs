@@ -6268,15 +6268,18 @@ fn along_travel(correction: (f32, f32), velocity: [f32; 3]) -> bool {
     whole > 0.0 && correction.0 * velocity[0] + correction.1 * velocity[1] > 0.7 * whole
 }
 
-/// The correction a copy is steered by this tick: the last one moved toward
-/// what the gap asks (`desired`) by at most [`CATCH_RATE`] m/s², and never
-/// more than the cap in force for the correction itself: [`catch_cap`] while
-/// the copy catches up and it pushes along the owner's travel (`velocity`),
-/// the usual cap otherwise. So nothing of a boost stays on after a turn, or
-/// once the catch-up ends. A correction that leaps to its cap is a jolt: a
-/// copy stopped by its owner's hitch was given 37 m/s in one tick when the
-/// next state came. Under a metre a second it is the gap's own, so after a
-/// put in place the copy does not drive on ahead of where it was put.
+/// The correction a copy is steered by this tick. It may only grow toward what
+/// the gap asks (`desired`), by at most [`CATCH_RATE`] m/s², so it never leaps
+/// to its cap: a copy stopped by its owner's hitch was given 37 m/s in one tick
+/// when the next state came. It is never more than the cap in force for the
+/// correction itself: [`catch_cap`] while the copy catches up and both the gap
+/// and the eased correction push along the owner's travel (`velocity`), the
+/// usual cap otherwise. And it never pushes on along their travel further than
+/// the gap asks now: after a brake, an overshoot or a snap back a forward
+/// correction left over from the boost would only carry the copy past its
+/// owner, so it is the gap's own at once. Under a metre a second it is the
+/// gap's own too, so after a put in place the copy does not drive on ahead of
+/// where it was put.
 fn eased_correction(
     previous: (f32, f32),
     desired: (f32, f32),
@@ -6291,13 +6294,24 @@ fn eased_correction(
     let (dx, dy) = (desired.0 - previous.0, desired.1 - previous.1);
     let f = (CATCH_RATE * dt.clamp(0.0, 0.10) / dx.hypot(dy).max(0.001)).min(1.0);
     let eased = (previous.0 + dx * f, previous.1 + dy * f);
-    let cap = if catching && along_travel(eased, velocity) {
+    let cap = if catching && along_travel(desired, velocity) && along_travel(eased, velocity) {
         catch_cap(speed)
     } else {
         (2.5 + 0.20 * speed.abs()).min(7.0)
     };
     let scale = (cap / eased.0.hypot(eased.1).max(0.001)).min(1.0);
-    (eased.0 * scale, eased.1 * scale)
+    let eased = (eased.0 * scale, eased.1 * scale);
+    let travel = velocity[0].hypot(velocity[1]);
+    let ahead = (eased.0 - desired.0) * velocity[0] + (eased.1 - desired.1) * velocity[1];
+    if travel > 0.0 && ahead > 0.0 {
+        let cut = ahead / travel;
+        (
+            eased.0 - velocity[0] / travel * cut,
+            eased.1 - velocity[1] / travel * cut,
+        )
+    } else {
+        eased
+    }
 }
 
 /// How long a copy must fail to take its velocity before it glides.
@@ -8944,8 +8958,9 @@ mod tests {
 
     /// After a hitch a copy closes a gap at up to [`catch_cap`] along its owner's travel, and its
     /// correction gets there at [`CATCH_RATE`]: never past the cap in force for the correction
-    /// itself, so nothing of a boost stays on after a turn or once the catch-up ends, and under a
-    /// metre a second it is the gap's own, so a copy put in place does not drive on ahead.
+    /// itself, so nothing of a boost stays on after a turn or once the catch-up ends; never on
+    /// further than the gap asks, so none outlives a brake, an overshoot or a snap back; and under
+    /// a metre a second it is the gap's own, so a copy put in place does not drive on ahead.
     #[test]
     fn a_copy_closes_at_a_bounded_pace_and_without_a_leap() {
         assert_eq!(catch_cap(0.0), 7.0);
@@ -8976,14 +8991,22 @@ mod tests {
             (eased_correction((0.0, 0.0), (20.0, 0.0), road, 30.0, true, 1.0).0 - 3.0).abs()
                 < 0.001
         );
-        // Down the same way; under a metre a second, the gap's own at once.
-        assert!(
-            (eased_correction((20.0, 0.0), (5.0, 0.0), road, 30.0, true, 0.016).0 - 19.52).abs()
-                < 0.001
-        );
+        // Down: what the gap asks now, at once. Under a metre a second, the gap's own too.
+        let nearer = eased_correction((20.0, 0.0), (4.0, 0.0), road, 30.0, true, 0.016);
+        assert!((nearer.0 - 4.0).abs() < 0.001, "{nearer:?}");
         assert_eq!(
             eased_correction((20.0, 0.0), (0.5, -0.5), road, 30.0, true, 0.016),
             (0.5, -0.5)
+        );
+        // The gap reverses under the boost with the heading unchanged: the owner braked, the copy
+        // overshot, or the target snapped back. The gap asks to be pulled back, and the correction
+        // is the gap's own at once: no forward boost outlives the gap it was for.
+        let braked = eased_correction(c, (-3.7, 0.0), road, 30.0, true, 0.016);
+        assert!((braked.0 + 3.7).abs() < 0.001, "{braked:?}");
+        let snapped = eased_correction(c, (-7.0, 0.0), road, 30.0, true, 0.016);
+        assert!(
+            (snapped.0 + 7.0).abs() < 0.001 && snapped.1 == 0.0,
+            "{snapped:?}"
         );
         // A turn: boosted to twenty behind an owner going along x, the owner now goes along y and the
         // gap lies across their travel. What is left of the boost is cut to the usual cap at once.
